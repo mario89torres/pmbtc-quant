@@ -4,9 +4,9 @@
 
 // Global state variables
 let socket = null;
-let currentMarket = null;
-let selectedTokenId = null;
-let selectedOutcomeName = "";
+let selectedTokenId = null; // synced from the backend's actual (auto-rolled) token once running
+let selectedAsset = "btc";
+let selectedOutcomeName = "Up";
 let isBotRunning = false;
 let executionMode = "dry_run"; // "dry_run" or "live"
 let orderbookPollInterval = null;
@@ -17,9 +17,9 @@ const botStatusIndicator = document.getElementById("bot-status-indicator");
 const walletAddressDisplay = document.getElementById("wallet-address-display");
 const btnDryRun = document.getElementById("btn-dry-run");
 const btnLive = document.getElementById("btn-live");
-const searchInput = document.getElementById("market-search-input");
-const btnSearch = document.getElementById("btn-search");
-const searchResults = document.getElementById("search-results");
+const selectAsset = document.getElementById("select-asset");
+const btnOutcomeUp = document.getElementById("btn-outcome-up");
+const btnOutcomeDown = document.getElementById("btn-outcome-down");
 const selectStrategy = document.getElementById("select-strategy");
 const selectedMarketInfo = document.getElementById("selected-market-info");
 const bannerQuestion = document.getElementById("banner-question-text");
@@ -39,12 +39,22 @@ const statPnl = document.getElementById("stat-pnl");
 const terminalOutput = document.getElementById("terminal-output");
 const btnClearLogs = document.getElementById("btn-clear-logs");
 const activeOrdersTableBody = document.getElementById("active-orders-table-body");
+const analysisConnBadge = document.getElementById("analysis-conn-badge");
+const anForecast = document.getElementById("an-forecast");
+const anCanTrade = document.getElementById("an-can-trade");
+const anPEnsemble = document.getElementById("an-p-ensemble");
+const anEdge = document.getElementById("an-edge");
+const anEv = document.getElementById("an-ev");
+const anKelly = document.getElementById("an-kelly");
+const anRiskRegime = document.getElementById("an-risk-regime");
+const anSecondsLeft = document.getElementById("an-seconds-left");
+const anTotalTrades = document.getElementById("an-total-trades");
+const anMarketInfo = document.getElementById("an-market-info");
 
 // Initialize application
 document.addEventListener("DOMContentLoaded", () => {
     connectWebSocket();
     setupEventListeners();
-    performSearch(); // initial search on 'crypto'
 });
 
 // Setup WebSockets connection
@@ -83,11 +93,12 @@ function setupEventListeners() {
     btnDryRun.addEventListener("click", () => setExecutionMode("dry_run"));
     btnLive.addEventListener("click", () => setExecutionMode("live"));
 
-    // Search trigger
-    btnSearch.addEventListener("click", performSearch);
-    searchInput.addEventListener("keypress", (e) => {
-        if (e.key === "Enter") performSearch();
+    // Market target: asset + outcome side (used to auto-roll the 15m window)
+    selectAsset.addEventListener("change", () => {
+        selectedAsset = selectAsset.value;
     });
+    btnOutcomeUp.addEventListener("click", () => setOutcomeSide("Up"));
+    btnOutcomeDown.addEventListener("click", () => setOutcomeSide("Down"));
 
     // Bot engine action button
     btnBotToggle.addEventListener("click", toggleBotEngine);
@@ -127,106 +138,11 @@ function setExecutionMode(mode) {
     }
 }
 
-// Query Gamma API via our proxy
-async function performSearch() {
-    const query = searchInput.value.trim();
-    if (!query) return;
-
-    searchResults.innerHTML = `<div class="loading-state"><i class="fa-solid fa-circle-notch fa-spin"></i> Fetching markets...</div>`;
-
-    try {
-        const response = await fetch(`/api/search?query=${encodeURIComponent(query)}`);
-        if (!response.ok) throw new Error("Search request failed");
-        
-        const data = await response.json();
-        renderSearchResults(data);
-    } catch (err) {
-        console.error(err);
-        searchResults.innerHTML = `<div class="empty-state">Failed to query Polymarket. Make sure server is running.</div>`;
-    }
-}
-
-// Render search results
-function renderSearchResults(markets) {
-    if (!markets || markets.length === 0) {
-        searchResults.innerHTML = `<div class="empty-state">No active tradeable markets found.</div>`;
-        return;
-    }
-
-    searchResults.innerHTML = "";
-    markets.forEach((market) => {
-        const item = document.createElement("div");
-        item.className = "search-item";
-        
-        const img = market.image ? market.image : "https://polymarket.com/favicon.png";
-        
-        item.innerHTML = `
-            <img class="search-item-img" src="${img}" onerror="this.src='https://polymarket.com/favicon.png'">
-            <div class="search-item-info">
-                <span class="search-item-title">${market.title}</span>
-                <span class="search-item-slug">${market.slug}</span>
-            </div>
-        `;
-        
-        item.addEventListener("click", () => {
-            // Remove previous selections
-            document.querySelectorAll(".search-item").forEach(el => el.classList.remove("selected"));
-            item.classList.add("selected");
-            selectMarket(market);
-        });
-        
-        searchResults.appendChild(item);
-    });
-}
-
-// Select a market and construct outcomes
-function selectMarket(market) {
-    currentMarket = market;
-    
-    // Reset selections
-    selectedTokenId = null;
-    selectedOutcomeName = "";
-    
-    // UI displays
-    selectedMarketInfo.classList.remove("hidden");
-    bannerQuestion.textContent = market.question;
-    
-    // Clear outcomes group
-    bannerOutcomeGroup.innerHTML = "";
-    
-    // Generate YES/NO buttons
-    market.outcomes.forEach((outcome, idx) => {
-        const btn = document.createElement("button");
-        btn.className = `outcome-btn ${outcome.toLowerCase() === 'yes' ? 'yes-btn' : 'no-btn'}`;
-        btn.textContent = outcome.toUpperCase();
-        
-        btn.addEventListener("click", () => {
-            document.querySelectorAll(".outcome-btn").forEach(el => el.classList.remove("active"));
-            btn.classList.add("active");
-            
-            selectedOutcomeName = outcome;
-            selectedTokenId = market.clobTokenIds[idx];
-            
-            activeTokenDisplay.textContent = selectedTokenId.substring(0, 12) + "...";
-            activeTokenDisplay.title = selectedTokenId;
-            
-            // Enable action button if not already running
-            if (!isBotRunning) {
-                btnBotToggle.disabled = false;
-            }
-            
-            // Trigger order book loading
-            fetchOrderbook();
-            setupOrderbookPolling();
-        });
-        
-        bannerOutcomeGroup.appendChild(btn);
-    });
-
-    // Reset order book display
-    midPriceDisplay.textContent = "--";
-    spreadValueDisplay.textContent = "--";
-    resetOrderbookLadder();
+// Handle Up/Down outcome toggle in the Market Target card
+function setOutcomeSide(side) {
+    selectedOutcomeName = side;
+    btnOutcomeUp.classList.toggle("active", side === "Up");
+    btnOutcomeDown.classList.toggle("active", side === "Down");
 }
 
 // Poll order book details
@@ -395,8 +311,6 @@ async function toggleBotEngine() {
         }
     } else {
         // Start engine
-        if (!selectedTokenId) return;
-        
         const orderSize = parseFloat(inputOrderSize.value);
         const spread = parseFloat(inputSpread.value);
         
@@ -409,10 +323,13 @@ async function toggleBotEngine() {
             return;
         }
 
+        // No manual token_id: auto_roll=True lets the backend (market_resolver.py)
+        // pick and keep following the live 15m window for the chosen asset/side.
         const payload = {
-            token_id: selectedTokenId,
-            market_title: currentMarket.title,
+            auto_roll: true,
+            asset: selectedAsset,
             outcome_name: selectedOutcomeName,
+            market_title: `${selectedAsset.toUpperCase()} Up/Down (auto-roll)`,
             mode: executionMode,
             strategy: selectStrategy.value,
             order_size_usdc: orderSize,
@@ -453,7 +370,34 @@ async function toggleBotEngine() {
 function updateBotStatus(data) {
     isBotRunning = data.is_running;
 
+    // Always refresh the analysis bridge + trade/market info, running or not,
+    // since these reflect the last known state of active_bot on the backend.
+    updateAnalysisBridge(data);
+
     if (isBotRunning) {
+        // Sync the order book ladder + active-token badge to the token the
+        // backend is ACTUALLY trading. auto_roll=True means bot.py resolves
+        // its own 15m BTC/ETH/... window server-side (via market_resolver.py),
+        // so we can't know the real token_id until the backend reports it.
+        if (data.token_id && data.token_id !== selectedTokenId) {
+            selectedTokenId = data.token_id;
+            activeTokenDisplay.textContent = selectedTokenId.substring(0, 12) + "...";
+            activeTokenDisplay.title = selectedTokenId;
+
+            if (data.market_title) {
+                selectedMarketInfo.classList.remove("hidden");
+                bannerQuestion.textContent = data.market_title;
+                bannerOutcomeGroup.innerHTML = `
+                    <button class="outcome-btn ${data.outcome_name === 'Down' ? 'no-btn' : 'yes-btn'} active" disabled>
+                        ${(data.outcome_name || "--").toUpperCase()}${data.auto_roll ? " (auto_roll)" : ""}
+                    </button>
+                `;
+            }
+
+            fetchOrderbook();
+            setupOrderbookPolling();
+        }
+
         // Update dashboard indicators
         if (data.mode === "dry_run") {
             setIndicatorState(botStatusIndicator, "active-pulse-blue", "Engine: Simulating");
@@ -467,7 +411,9 @@ function updateBotStatus(data) {
         selectStrategy.disabled = true;
         btnDryRun.disabled = true;
         btnLive.disabled = true;
-        document.querySelectorAll(".outcome-btn").forEach(el => el.disabled = true);
+        selectAsset.disabled = true;
+        btnOutcomeUp.disabled = true;
+        btnOutcomeDown.disabled = true;
         
         // Update toggle button state
         btnBotToggle.innerHTML = `<i class="fa-solid fa-square-full"></i> Stop Bot Engine`;
@@ -489,6 +435,14 @@ function updateBotStatus(data) {
     } else {
         // Update indicators
         setIndicatorState(botStatusIndicator, "inactive-dot", "Engine: Inactive");
+
+        // Stop polling the (now stale) auto-rolled market's order book. The
+        // ladder keeps showing its last snapshot for review, it just won't
+        // keep refreshing for a session that no longer exists.
+        if (orderbookPollInterval) {
+            clearInterval(orderbookPollInterval);
+            orderbookPollInterval = null;
+        }
         
         // Re-enable settings
         inputOrderSize.disabled = false;
@@ -496,15 +450,14 @@ function updateBotStatus(data) {
         selectStrategy.disabled = false;
         btnDryRun.disabled = false;
         btnLive.disabled = false;
-        document.querySelectorAll(".outcome-btn").forEach(el => el.disabled = false);
+        selectAsset.disabled = false;
+        btnOutcomeUp.disabled = false;
+        btnOutcomeDown.disabled = false;
         
-        // Set toggle button back to start
+        // Set toggle button back to start (always available -- asset/side always have a value)
         btnBotToggle.innerHTML = `<i class="fa-solid fa-play"></i> Start Bot Engine`;
         btnBotToggle.className = "action-btn start-btn";
-        
-        if (!selectedTokenId) {
-            btnBotToggle.disabled = true;
-        }
+        btnBotToggle.disabled = false;
 
         // Clear active orders table
         activeOrdersTableBody.innerHTML = `
@@ -513,6 +466,65 @@ function updateBotStatus(data) {
             </tr>
         `;
     }
+}
+
+// Populate the "Analysis Bridge" card from the Node core signal + bot status.
+// data.analysis_signal comes from backend/analysis_client.py (AnalysisSignal),
+// bridged from server.js /api/summary (GBM + logistic regression + Kelly).
+function updateAnalysisBridge(data) {
+    const sig = data.analysis_signal;
+
+    // Total trades + active market info are independent of the signal itself.
+    anTotalTrades.textContent = data.total_trades != null ? data.total_trades : "0";
+    if (data.market_title) {
+        const rollLabel = data.auto_roll ? `auto_roll: ${(data.asset || "").toUpperCase()}` : "manual";
+        anMarketInfo.textContent = `${data.market_title} (${data.outcome_name || "--"}, ${rollLabel})`;
+    } else {
+        anMarketInfo.textContent = "-- (auto_roll: --)";
+    }
+
+    if (!sig) {
+        analysisConnBadge.textContent = "No Signal";
+        analysisConnBadge.className = "analysis-conn-badge";
+        anForecast.textContent = "--";
+        anCanTrade.textContent = "--";
+        anCanTrade.className = "stat-val font-mono";
+        anPEnsemble.textContent = "--";
+        anEdge.textContent = "--";
+        anEv.textContent = "--";
+        anKelly.textContent = "--";
+        anRiskRegime.textContent = "--";
+        anRiskRegime.className = "stat-val font-mono";
+        anSecondsLeft.textContent = "--";
+        return;
+    }
+
+    // Connection badge: sig.ok reflects whether /api/summary was reachable and parseable.
+    if (sig.ok) {
+        analysisConnBadge.textContent = "Connected";
+        analysisConnBadge.className = "analysis-conn-badge conn-ok";
+    } else {
+        analysisConnBadge.textContent = "Signal Error";
+        analysisConnBadge.className = "analysis-conn-badge conn-error";
+    }
+
+    anForecast.textContent = sig.forecast || sig.outcome_side || "--";
+
+    const canTrade = sig.can_trade;
+    anCanTrade.textContent = canTrade == null ? "--" : (canTrade ? "Yes" : "No");
+    anCanTrade.className = `stat-val font-mono ${canTrade == null ? "" : (canTrade ? "trade-yes" : "trade-no")}`;
+
+    anPEnsemble.textContent = sig.p_ensemble != null ? `${(sig.p_ensemble * 100).toFixed(1)}%` : "--";
+    anEdge.textContent = sig.edge_pct != null ? `${sig.edge_pct >= 0 ? "+" : ""}${sig.edge_pct.toFixed(2)}%` : "--";
+    anEv.textContent = sig.ev != null ? sig.ev.toFixed(4) : "--";
+    anKelly.textContent = sig.kelly_fraction != null ? `${(sig.kelly_fraction * 100).toFixed(2)}%` : "--";
+
+    const regime = sig.risk_regime || "--";
+    anRiskRegime.textContent = regime;
+    const regimeClass = regime === "LOW" ? "regime-low" : regime === "MEDIUM" ? "regime-medium" : regime === "HIGH" ? "regime-high" : "";
+    anRiskRegime.className = `stat-val font-mono ${regimeClass}`;
+
+    anSecondsLeft.textContent = sig.seconds_left != null ? `${Math.round(sig.seconds_left)}s` : "--";
 }
 
 // Render active orders in the table

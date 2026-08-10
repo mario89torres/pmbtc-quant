@@ -2,6 +2,9 @@
 *.db
 *.db-shm
 *.db-wal
+# Copias de seguridad tipo *.db.bak-* (p.ej. antes de un merge): el patrón de
+# arriba no las cubre porque no terminan literalmente en .db/.db-shm/.db-wal.
+*.db.bak-*
 data/
 
 # Dependencias Node.js

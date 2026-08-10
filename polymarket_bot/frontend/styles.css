@@ -761,6 +761,64 @@ body {
     font-weight: 600;
 }
 
+/* Analysis Bridge (Node core signal) */
+.analysis-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr 1fr 1fr;
+    gap: 12px;
+}
+
+@media (max-width: 1100px) {
+    .analysis-grid {
+        grid-template-columns: 1fr 1fr;
+    }
+}
+
+.analysis-conn-badge {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    font-family: var(--font-mono);
+    padding: 3px 8px;
+    border-radius: 20px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-muted);
+    border: 1px solid var(--border-card);
+}
+
+.analysis-conn-badge.conn-ok {
+    background: var(--green-buy-alpha);
+    color: var(--green-buy);
+    border-color: rgba(0, 230, 118, 0.3);
+}
+
+.analysis-conn-badge.conn-error {
+    background: var(--red-sell-alpha);
+    color: var(--red-sell);
+    border-color: rgba(255, 23, 68, 0.3);
+}
+
+.stat-val.regime-low {
+    color: var(--green-buy);
+}
+
+.stat-val.regime-medium {
+    color: #ffb703;
+}
+
+.stat-val.regime-high {
+    color: var(--red-sell);
+}
+
+.stat-val.trade-yes {
+    color: var(--green-buy);
+}
+
+.stat-val.trade-no {
+    color: var(--text-muted);
+}
+
 /* Terminal Console styling */
 .clear-logs-btn {
     background: transparent;

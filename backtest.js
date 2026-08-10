@@ -81,7 +81,9 @@ const velas = db
   .prepare('SELECT * FROM buckets WHERE outcome IS NOT NULL ORDER BY start_ts')
   .all();
 const qTicks = db.prepare(
-  'SELECT ts, t_left, cl_price, up_ask, down_ask FROM ticks WHERE start_ts=? ORDER BY ts'
+  // up_bid es imprescindible: la estrategia se ancla al mid del mercado, no al
+  // modelo propio. Sin él, decidir() aborta en silencio y no entra nunca.
+  'SELECT ts, t_left, cl_price, up_bid, up_ask, down_ask FROM ticks WHERE start_ts=? ORDER BY ts'
 );
 
 // Se evalúa cada vela una vez por umbral. Barrer el umbral en vez de fijar uno

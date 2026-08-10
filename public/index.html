@@ -65,6 +65,10 @@
   .tag.down{background:rgba(255,0,85,.15);color:var(--down);border: 1px solid rgba(255,0,85,.3);text-shadow: 0 0 8px rgba(255,0,85,.5)}
   .tag.live{background:rgba(0,243,255,.15);color:var(--cl);border: 1px solid rgba(0,243,255,.4);box-shadow: 0 0 10px rgba(0,243,255,.3)}
   .tag.na{background:#161f30;color:var(--faint)}
+  .bk > div:last-child{display:flex;flex-direction:column;align-items:flex-end;gap:4px}
+  .mk{font:10px var(--mono);padding:2px 7px;border-radius:4px;font-weight:700;white-space:nowrap}
+  .mk.pos{background:rgba(0,255,102,.12);color:var(--up);border:1px solid rgba(0,255,102,.3)}
+  .mk.neg{background:rgba(255,0,85,.12);color:var(--down);border:1px solid rgba(255,0,85,.3)}
   .charts{display:flex;flex-direction:column;gap:16px}
   .legend{display:flex;gap:16px;flex-wrap:wrap;font:11px var(--mono);color:var(--dim);
           padding:4px 14px 8px}
@@ -1077,10 +1081,19 @@ function renderBuckets() {
       : '') + (b.outcomeSource === 'settlement'
       ? '<span class="ok" title="Outcome tomado de la resolución real de Polymarket">✓stl</span>'
       : '');
+    // Spread capturado por el bot maker en esta vela, si cotizó y cerró algo.
+    // Solo se muestra cuando hubo fill: en el 99% de las velas el bot no llegó
+    // a cruzar (cotiza en el toque), y llenar la lista de "0.0¢" en cada una
+    // sería ruido, no información.
+    const maker = b.makerFills > 0
+      ? `<span class="mk ${b.makerPnl >= 0 ? 'pos' : 'neg'}" title="${b.makerFills} fill(es) del bot maker · PnL ${signed(b.makerPnl, 3)} USDC">
+           🎯 ${b.makerSpreadC == null ? '' : signed(b.makerSpreadC, 2) + '¢'}
+         </span>`
+      : '';
     return `<div class="bk ${b.startTs === selected ? 'sel' : ''}" data-ts="${b.startTs}">
       <div><div class="t">${hora} UTC</div>
       <div class="m">${b.ticks} ticks · ${b.move == null ? 'mov —' : 'mov ' + signed(b.move)} ${q}</div></div>
-      <div>${tag}</div></div>`;
+      <div>${tag}${maker}</div></div>`;
   }).join('');
   el.querySelectorAll('.bk').forEach((n) =>
     n.addEventListener('click', () => select(Number(n.dataset.ts), true)));

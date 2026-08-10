@@ -8,6 +8,10 @@ const DB_PATH = process.env.PMBTC_DB || path.join(__dirname, '..', 'pmbtc.db');
 function open() {
   const db = new Database(DB_PATH);
   db.pragma('journal_mode = WAL');
+  // Ahora escriben varios procesos a la vez (colector, relleno de trades,
+  // backfill). Sin esto, el que llegue segundo revienta con SQLITE_BUSY en vez
+  // de esperar su turno.
+  db.pragma('busy_timeout = 30000');
   db.exec(`
     CREATE TABLE IF NOT EXISTS buckets (
       start_ts     INTEGER PRIMARY KEY,
@@ -54,6 +58,29 @@ function open() {
       price  REAL NOT NULL,
       PRIMARY KEY (source, ts)
     ) WITHOUT ROWID;
+
+    -- Operaciones ejecutadas, de data-api.polymarket.com/trades.
+    --
+    -- Es lo que faltaba para poder medir al maker: con solo instantáneas del
+    -- libro no se puede saber si te habrían llenado ni cuánta selección adversa
+    -- sufres, así que cualquier simulación de fills es un supuesto inventado.
+    -- Con los trades se contrasta cada operación contra el libro del momento y
+    -- la selección adversa se MIDE en vez de postularse.
+    CREATE TABLE IF NOT EXISTS trades (
+      tx_hash      TEXT NOT NULL,
+      proxy_wallet TEXT NOT NULL,
+      asset        TEXT NOT NULL,   -- token id
+      side         TEXT NOT NULL,   -- BUY | SELL (visto desde el taker)
+      outcome      TEXT,            -- Up | Down
+      ts           INTEGER NOT NULL,-- segundos
+      price        REAL NOT NULL,
+      size         REAL NOT NULL,
+      start_ts     INTEGER NOT NULL,-- vela a la que pertenece
+      -- Una misma transacción puede contener varios fills, así que la clave
+      -- incluye lado, precio y tamaño además del hash y la cartera.
+      PRIMARY KEY (tx_hash, proxy_wallet, asset, side, price, size)
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS trades_bucket ON trades (start_ts, ts);
   `);
   migrate(db);
   return db;

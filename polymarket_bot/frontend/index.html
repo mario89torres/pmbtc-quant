@@ -10,7 +10,7 @@
     <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@300;400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet">
     <!-- FontAwesome for Premium Icons -->
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-    <link rel="stylesheet" href="/styles.css">
+    <link rel="stylesheet" href="/styles.css?v=1786138085">
 </head>
 <body>
     <div class="glass-bg"></div>
@@ -67,20 +67,34 @@
                     </div>
                 </div>
 
-                <!-- Market Search/Explorer -->
-                <div class="glass-card panel-card" id="search-card">
+                <!-- Market Target: what the bot auto-rolls into -->
+                <div class="glass-card panel-card" id="target-card">
                     <div class="card-header">
-                        <i class="fa-solid fa-magnifying-glass card-icon"></i>
-                        <h2>Market Explorer</h2>
+                        <i class="fa-solid fa-bullseye card-icon"></i>
+                        <h2>Market Target</h2>
                     </div>
                     <div class="card-body">
-                        <div class="search-bar">
-                            <input type="text" id="market-search-input" placeholder="Search markets (e.g., Bitcoin, Fed, Election)..." value="crypto">
-                            <button id="btn-search"><i class="fa-solid fa-search"></i></button>
+                        <div class="input-field">
+                            <label for="select-asset">Underlying Asset</label>
+                            <select id="select-asset">
+                                <option value="btc" selected>Bitcoin (BTC)</option>
+                                <option value="eth">Ethereum (ETH)</option>
+                                <option value="sol">Solana (SOL)</option>
+                                <option value="xrp">XRP</option>
+                            </select>
                         </div>
-                        <div class="search-results-container" id="search-results">
-                            <div class="loading-state hidden"><i class="fa-solid fa-circle-notch fa-spin"></i> Fetching markets...</div>
-                            <div class="empty-state">Enter a term to search active Polymarket markets.</div>
+
+                        <div class="input-group-row">
+                            <label>Outcome Side</label>
+                            <div class="mode-toggle-group">
+                                <button class="mode-btn active" id="btn-outcome-up">Up</button>
+                                <button class="mode-btn" id="btn-outcome-down">Down</button>
+                            </div>
+                        </div>
+
+                        <div class="info-row">
+                            <span class="info-label">Window:</span>
+                            <span class="info-value text-glow-blue">Auto-roll (15 min, rolling)</span>
                         </div>
                     </div>
                 </div>
@@ -101,15 +115,6 @@
                             </select>
                         </div>
                         
-                        <!-- Selected Market Outcome details -->
-                        <div class="selected-market-banner hidden" id="selected-market-info">
-                            <div class="banner-title">Selected Target:</div>
-                            <div class="banner-question" id="banner-question-text">Will BTC hit $100k?</div>
-                            <div class="outcome-selector-group" id="banner-outcome-group">
-                                <!-- Generated outcomes buttons (YES / NO) -->
-                            </div>
-                        </div>
-
                         <!-- Numeric inputs -->
                         <div class="input-grid">
                             <div class="input-field">
@@ -127,7 +132,7 @@
                         </div>
 
                         <!-- Big Action Toggle Button -->
-                        <button class="action-btn start-btn" id="btn-bot-toggle" disabled>
+                        <button class="action-btn start-btn" id="btn-bot-toggle">
                             <i class="fa-solid fa-play"></i> Start Bot Engine
                         </button>
                     </div>
@@ -146,6 +151,13 @@
                         <span class="active-token-badge" id="active-token-display">No Token Selected</span>
                     </div>
                     <div class="card-body orderbook-container">
+                        <!-- Populated once the backend confirms the auto-rolled market it's actually trading -->
+                        <div class="selected-market-banner hidden" id="selected-market-info">
+                            <div class="banner-title">Currently Trading:</div>
+                            <div class="banner-question" id="banner-question-text">--</div>
+                            <div class="outcome-selector-group" id="banner-outcome-group"></div>
+                        </div>
+
                         <div class="mid-price-banner">
                             <span class="mid-price-label">MID PRICE</span>
                             <span class="mid-price-value" id="mid-price-display">--</span>
@@ -176,6 +188,59 @@
                                 </div>
                                 <div class="empty-book-label">Select a market outcome to view bids</div>
                             </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Node Core Analysis Bridge -->
+                <div class="glass-card panel-card" id="analysis-card">
+                    <div class="card-header">
+                        <i class="fa-solid fa-diagram-project card-icon"></i>
+                        <h2>Analysis Bridge (Node Core)</h2>
+                        <span class="analysis-conn-badge" id="analysis-conn-badge">No Signal</span>
+                    </div>
+                    <div class="card-body">
+                        <div class="analysis-grid">
+                            <div class="stat-box">
+                                <span class="stat-label">Forecast Side</span>
+                                <span class="stat-val font-mono" id="an-forecast">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Can Trade</span>
+                                <span class="stat-val font-mono" id="an-can-trade">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">P(Ensemble)</span>
+                                <span class="stat-val font-mono" id="an-p-ensemble">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Edge (%)</span>
+                                <span class="stat-val font-mono" id="an-edge">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Expected Value</span>
+                                <span class="stat-val font-mono" id="an-ev">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Kelly Fraction</span>
+                                <span class="stat-val font-mono" id="an-kelly">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Risk Regime</span>
+                                <span class="stat-val font-mono" id="an-risk-regime">--</span>
+                            </div>
+                            <div class="stat-box">
+                                <span class="stat-label">Seconds Left</span>
+                                <span class="stat-val font-mono" id="an-seconds-left">--</span>
+                            </div>
+                        </div>
+                        <div class="info-row" style="margin-top: 12px;">
+                            <span class="info-label">Total Sim Trades:</span>
+                            <span class="info-value font-mono" id="an-total-trades">0</span>
+                        </div>
+                        <div class="info-row">
+                            <span class="info-label">Active Market:</span>
+                            <span class="info-value" id="an-market-info">-- (auto_roll: --)</span>
                         </div>
                     </div>
                 </div>
@@ -256,6 +321,6 @@
     </div>
 
     <!-- Script Entrypoint -->
-    <script src="/app.js"></script>
+    <script src="/app.js?v=1786138085"></script>
 </body>
 </html>

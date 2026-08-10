@@ -11,6 +11,7 @@ const { open } = require('./src/db');
 const { PriceFeed } = require('./src/feed');
 const { BUCKET, bucketStart, fetchMarket, fetchBook } = require('./src/gamma');
 const { resolvePrice, priceBounds } = require('./src/prices');
+const { capturarVela, crearInsert } = require('./src/trades');
 
 const SAMPLE_MS = Number(process.env.PMBTC_SAMPLE_MS || 2000);
 const args = process.argv.slice(2);
@@ -26,6 +27,7 @@ process.on('unhandledRejection', (e) => {
   log('RECHAZO NO CAPTURADO (el colector sigue vivo):', e && e.message ? e.message : e);
 });
 
+const insertarTrades = crearInsert(db);
 const insUnderlying = db.prepare(
   'INSERT OR IGNORE INTO underlying (source, ts, price) VALUES (?, ?, ?)'
 );
@@ -252,6 +254,32 @@ async function finalize(startTs, endTs, n) {
   log(`[bucket ${startTs}] cierre ${fin.price.toFixed(2)} (${move >= 0 ? '+' : ''}${move.toFixed(2)}) -> ${outcome} | ${n} ticks`);
 
   verifySettlement(startTs).catch((e) => log(`[bucket ${startTs}] verificación abortada:`, e.message));
+  capturarTrades(startTs).catch((e) => log(`[bucket ${startTs}] captura de trades abortada:`, e.message));
+}
+
+// Baja las operaciones ejecutadas de la vela recién cerrada.
+//
+// Se espera un poco antes: justo al cierre todavía están liquidándose las
+// últimas, y bajarlas a medias obligaría a repescarlas después. Se reintenta
+// porque la captura es acumulativa (INSERT OR IGNORE), así que repetir no
+// duplica y sí rellena lo que faltara.
+async function capturarTrades(startTs) {
+  const fila = db.prepare('SELECT condition_id FROM buckets WHERE start_ts=?').get(startTs);
+  if (!fila || !fila.condition_id) return;
+
+  for (const espera of [60, 300]) {
+    await sleep(espera * 1000);
+    try {
+      const { bajadas, nuevas } = await capturarVela(
+        db,
+        { startTs, conditionId: fila.condition_id },
+        { insertar: insertarTrades, pausaMs: 200 }
+      );
+      log(`[bucket ${startTs}] trades: ${nuevas} nuevas de ${bajadas} bajadas`);
+    } catch (e) {
+      log(`[bucket ${startTs}] fallo bajando trades: ${e.message}`);
+    }
+  }
 }
 
 (async () => {

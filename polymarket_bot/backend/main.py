@@ -127,13 +127,24 @@ async def websocket_endpoint(websocket: WebSocket):
 
 # API Models
 class BotStartRequest(BaseModel):
-    token_id: str
+    # token_id ahora es OPCIONAL: solo se necesita si auto_roll=False y
+    # quieres fijar manualmente un mercado específico (ej. para pruebas
+    # históricas). Con auto_roll=True (default), bot.py resuelve solo la
+    # ventana BTC/ETH/... de 15 min activa vía market_resolver.py.
+    token_id: Optional[str] = None
     market_title: str = "Polymarket Market"
-    outcome_name: str
+    outcome_name: str = "Up"          # "Up" o "Down" -- lado que opera el bot
+    asset: str = "btc"                # usado solo si auto_roll=True: "btc", "eth", "sol", "xrp", ...
+    auto_roll: bool = True            # si True, ignora token_id fijo y sigue la ventana de 15m activa
     mode: str = "dry_run"
     strategy: str = "grid"
     order_size_usdc: float = 5.0
     spread_pct: float = 2.0
+    # --- Puente con el análisis del core Node (server.js) ---
+    use_analysis_signal: bool = True
+    analysis_base_url: str = "http://localhost:8787"
+    kelly_to_usdc_bankroll: float = 25.0
+    min_order_size_usdc: float = 1.0
 
 
 # REST Endpoints
@@ -212,24 +223,39 @@ async def start_bot(req: BotStartRequest):
     
     if active_bot and active_bot.is_running:
         raise HTTPException(status_code=400, detail="A bot is already running. Stop it first.")
-        
+
+    # Validación: si auto_roll está desactivado, sí hace falta un token_id manual.
+    if not req.auto_roll and not req.token_id:
+        raise HTTPException(
+            status_code=400,
+            detail="token_id es requerido cuando auto_roll=False. "
+                   "Actívalo (auto_roll=True) para que el bot siga la ventana de 15 min automáticamente."
+        )
+
     try:
         active_bot = PolymarketBot(
             token_id=req.token_id,
             market_title=req.market_title,
             outcome_name=req.outcome_name,
+            asset=req.asset,
+            auto_roll=req.auto_roll,
             mode=req.mode,
             strategy=req.strategy,
             order_size_usdc=req.order_size_usdc,
             spread_pct=req.spread_pct,
-            log_callback=add_log
+            log_callback=add_log,
+            use_analysis_signal=req.use_analysis_signal,
+            analysis_base_url=req.analysis_base_url,
+            kelly_to_usdc_bankroll=req.kelly_to_usdc_bankroll,
+            min_order_size_usdc=req.min_order_size_usdc,
         )
         
         # Clear log history for the new session
         logs_history.clear()
         
         await active_bot.start()
-        return {"status": "success", "message": f"Bot started on {req.market_title}"}
+        label = req.market_title if not req.auto_roll else f"ventana activa de {req.asset.upper()} 15m (auto_roll)"
+        return {"status": "success", "message": f"Bot started on {label}"}
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Failed to start bot: {str(e)}")
 
@@ -255,6 +281,23 @@ async def get_bot_status():
     if active_bot:
         return active_bot.get_status()
     return {"is_running": False}
+
+
+@app.get("/api/bot/trades")
+async def get_bot_trades(limit: int = 200):
+    """Operaciones registradas y agregados de lo capturado.
+
+    Lee del diario en disco, no del bot en memoria: así sigue respondiendo con
+    el histórico aunque el bot esté parado o se haya reiniciado el backend, que
+    era justo el caso en el que antes se perdía todo.
+    """
+    try:
+        from backend.trade_journal import TradeJournal
+    except ImportError:
+        from trade_journal import TradeJournal
+
+    journal = TradeJournal()
+    return {"summary": journal.resumen(), "trades": journal.recientes(limit)}
 
 
 if __name__ == "__main__":

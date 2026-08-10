@@ -6,6 +6,17 @@ from typing import Callable, Dict, List, Optional
 import httpx
 from dotenv import load_dotenv
 
+try:
+    # Cuando bot.py se importa como parte del paquete `backend` (p. ej. desde main.py: `from backend.bot import PolymarketBot`)
+    from backend.market_resolver import get_current_market_async, fetch_resolution_async
+    from backend.analysis_client import AnalysisClient, AnalysisSignal
+    from backend.trade_journal import TradeJournal
+except ImportError:
+    # Cuando bot.py se ejecuta/importa suelto (p. ej. `python bot.py` estando dentro de backend/)
+    from market_resolver import get_current_market_async, fetch_resolution_async
+    from analysis_client import AnalysisClient, AnalysisSignal
+    from trade_journal import TradeJournal
+
 # Try importing the official Polymarket CLOB client if installed
 try:
     from py_clob_client.client import ClobClient
@@ -20,30 +31,60 @@ load_dotenv()
 class PolymarketBot:
     def __init__(
         self,
-        token_id: str,
-        market_title: str,
-        outcome_name: str,
+        token_id: Optional[str] = None,
+        market_title: Optional[str] = None,
+        outcome_name: str = "Up",       # "Up" o "Down" -- lado que opera el bot
+        asset: str = "btc",             # usado solo si auto_roll=True
+        auto_roll: bool = True,         # si True, ignora token_id fijo y sigue la ventana de 15m activa
         mode: str = "dry_run",  # "dry_run" or "live"
         strategy: str = "grid",  # "grid" or "trend"
-        order_size_usdc: float = 4.0,  # Compras de 3 a 5 USD (promedio $4)
+        order_size_usdc: float = 4.0,  # Compras de 3 a 5 USD (promedio $4) -- tamaño BASE/MAXIMO
         spread_pct: float = 2.0,
-        log_callback: Optional[Callable[[str, str], None]] = None
+        log_callback: Optional[Callable[[str, str], None]] = None,
+        # --- Puente con el análisis del core Node (server.js) ---
+        use_analysis_signal: bool = True,   # si True, consulta /api/summary para gatear y dimensionar
+        analysis_base_url: str = "http://localhost:8787",
+        kelly_to_usdc_bankroll: float = 25.0,  # capital de referencia sobre el que se aplica kelly_fraction
+        min_order_size_usdc: float = 1.0,      # piso de tamaño cuando Kelly sugiere algo pequeño pero positivo
     ):
         self.token_id = token_id
         self.market_title = market_title
         self.outcome_name = outcome_name
+        self.asset = asset
+        self.auto_roll = auto_roll
+        self._current_window_epoch: Optional[int] = None
+        self._current_slug: Optional[str] = None
+        self._last_mid: Optional[float] = None
+
+        # Inventario que quedó vivo al cerrar una ventana y espera liquidarse
+        # contra el resultado real. Ver _process_settlements().
+        self._pending_settlements: List[Dict] = []
+        self.settlement_max_intentos = 40  # ~3.5 min a 5s por ciclo
         self.mode = mode
         self.strategy = strategy
         self.order_size_usdc = order_size_usdc
         self.spread_pct = spread_pct
         self.log_callback = log_callback or (lambda lvl, msg: print(f"[{lvl.upper()}] {msg}"))
-        
+
+        # --- Estado del puente de análisis ---
+        self.use_analysis_signal = use_analysis_signal
+        self.kelly_to_usdc_bankroll = kelly_to_usdc_bankroll
+        self.min_order_size_usdc = min_order_size_usdc
+        self.base_order_size_usdc = order_size_usdc  # tope superior; el tamaño real por ciclo se deriva de Kelly
+        # Kelly escribe AQUI, no sobre order_size_usdc. Antes lo sobrescribía y,
+        # como ese mismo campo era el denominador del skew y del tope de
+        # inventario, ajustar el tamaño movía en silencio los límites de riesgo.
+        self.current_order_size_usdc = order_size_usdc
+        self.max_inventory_orders = 3  # tope de inventario, en "órdenes" equivalentes
+        self._analysis_client = AnalysisClient(base_url=analysis_base_url) if use_analysis_signal else None
+        self._last_signal: Optional[AnalysisSignal] = None
+
         self.is_running = False
         self._task: Optional[asyncio.Task] = None
-        
+
         # Public CLOB endpoints
         self.clob_url = "https://clob.polymarket.com"
-        
+
         # Dry Run (Simulation) State
         self.sim_balance_usdc = 25.0  # Banca inicial de $25 USD
         self.sim_position = 0.0  # units of outcome tokens held
@@ -52,7 +93,11 @@ class PolymarketBot:
         self.sim_open_sell_order: Optional[Dict] = None
         self.total_sim_trades = 0
         self.realized_pnl = 0.0
-        
+
+        # Diario persistente. Los contadores de arriba se pierden al reiniciar;
+        # esto es lo que permite analizar después qué spread se capturó.
+        self.journal = TradeJournal()
+
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
         self._init_live_client()
@@ -61,7 +106,7 @@ class PolymarketBot:
         if self.mode == "live":
             priv_key = os.getenv("POLYMARKET_PRIVATE_KEY")
             funder = os.getenv("POLYMARKET_FUNDER_ADDRESS")
-            
+
             if not priv_key or priv_key == "your_polygon_private_key_here":
                 self.log("error", "Private key not configured in .env! Reverting to Dry Run mode for safety.")
                 self.mode = "dry_run"
@@ -71,7 +116,7 @@ class PolymarketBot:
                 self.log("error", "py-clob-client library not installed! Run `pip install py-clob-client`. Reverting to Dry Run.")
                 self.mode = "dry_run"
                 return
-                
+
             try:
                 self.log("info", f"Initializing Live Polymarket CLOB Client for wallet: {funder}...")
                 self.clob_client = ClobClient(
@@ -96,7 +141,7 @@ class PolymarketBot:
         if self.is_running:
             return
         self.is_running = True
-        self.log("info", f"Starting bot on: {self.market_title} ({self.outcome_name})")
+        self.log("info", f"Starting bot on: {self.market_title or '(resolviendo ventana activa...)'} ({self.outcome_name})")
         self.log("info", f"Mode: {self.mode.upper()} | Strategy: {self.strategy.upper()} | Order Size: {self.order_size_usdc} USDC | Spread: {self.spread_pct}%")
         self._task = asyncio.create_task(self._trading_loop())
 
@@ -114,80 +159,312 @@ class PolymarketBot:
         self.sim_open_buy_order = None
         self.sim_open_sell_order = None
 
+    async def _refresh_active_market(self, client: httpx.AsyncClient) -> bool:
+        """
+        Si auto_roll está activo, resuelve cuál es la ventana BTC/ETH/... de
+        15 min vigente y actualiza self.token_id / self.market_title si cambió.
+        Devuelve True si hay un mercado válido, aceptando órdenes, y con
+        margen de tiempo suficiente para operar con seguridad.
+        """
+        if not self.auto_roll:
+            return self.token_id is not None
+
+        info = await get_current_market_async(client, asset=self.asset)
+        if info is None:
+            self.log("warning", "No se pudo resolver la ventana activa todavía. Reintentando...")
+            return False
+
+        if info["window_epoch"] != self._current_window_epoch:
+            anterior_slug = self._current_slug
+            anterior_epoch = self._current_window_epoch
+
+            self._current_window_epoch = info["window_epoch"]
+            self._current_slug = info["slug"]
+            self.market_title = info["market_title"]
+            self.token_id = info["token_id_up"] if self.outcome_name == "Up" else info["token_id_down"]
+
+            # Al rotar de ventana, cancela cualquier orden simulada pendiente
+            # de la ventana anterior: no tiene sentido arrastrar posición de
+            # un mercado que ya cerró.
+            self.sim_open_buy_order = None
+            self.sim_open_sell_order = None
+
+            # El inventario que quede al cierre NO se arrastra: ese contrato
+            # resolvió a 0 o a 1. Se encola para liquidarlo contra el resultado
+            # real en cuanto Polymarket lo publique.
+            if anterior_epoch is not None and self.sim_position > 1e-9:
+                self._pending_settlements.append({
+                    "slug": anterior_slug,
+                    "epoch": anterior_epoch,
+                    "qty": self.sim_position,
+                    "avg_cost": self.sim_avg_buy_price,
+                    "last_mid": self._last_mid,
+                    "intentos": 0,
+                    # Se capturan aquí, no al liquidar: para entonces el bot ya
+                    # habrá rotado a la vela siguiente y estos campos apuntarían
+                    # al mercado equivocado.
+                    "token_id": self.token_id,
+                    "market_title": self.market_title,
+                })
+                self.log(
+                    "warning",
+                    f"Ventana cerrada con {self.sim_position:.2f} contratos en inventario "
+                    f"(coste medio ${self.sim_avg_buy_price:.3f}). Pendiente de liquidar al resultado real."
+                )
+                self.sim_position = 0.0
+                self.sim_avg_buy_price = 0.0
+
+            self.log("info", f"Nueva ventana activa: {self.market_title} | token_id={self.token_id}")
+
+        if not info.get("accepting_orders", False):
+            self.log("warning", "El mercado activo aún no acepta órdenes. Esperando...")
+            return False
+
+        # Zona de seguridad: no operar en los últimos 30s de la ventana
+        # (mismo filtro que usa src/maker_bot.js en el core de Node)
+        if info["seconds_left"] < 30:
+            self.log("info", f"Faltan {info['seconds_left']:.0f}s para el cierre. Pausando hasta la siguiente ventana.")
+            return False
+
+        return True
+
+    async def _process_settlements(self, client: httpx.AsyncClient):
+        """
+        Liquida el inventario que quedó vivo al cerrar cada ventana.
+
+        Es el riesgo principal de hacer de market maker en un binario: si te
+        pilla el vencimiento con posición, el contrato vale 0 o 1, no el mid.
+        Sin esto la simulación solo contabiliza los round-trips completados
+        —rentables por construcción— y nunca cobra la factura del vencimiento.
+
+        Polymarket tarda minutos en resolver, así que se reintenta. Si se agotan
+        los intentos se liquida al último mid observado y se avisa: es una
+        aproximación, no el resultado real.
+        """
+        if not self._pending_settlements:
+            return
+
+        siguen = []
+        for p in self._pending_settlements:
+            p["intentos"] += 1
+            resultado = None
+            if p["slug"]:
+                resultado = await fetch_resolution_async(client, p["slug"])
+
+            if resultado is not None:
+                gano = (resultado == self.outcome_name)
+                valor = 1.0 if gano else 0.0
+                aproximado = False
+            elif p["intentos"] < self.settlement_max_intentos:
+                siguen.append(p)
+                continue
+            else:
+                # Gamma no resolvió a tiempo: se usa el último mid conocido.
+                valor = p["last_mid"] if p["last_mid"] is not None else p["avg_cost"]
+                aproximado = True
+
+            ingreso = p["qty"] * valor
+            coste = p["qty"] * p["avg_cost"]
+            pnl = ingreso - coste
+
+            self.sim_balance_usdc += ingreso
+            self.realized_pnl += pnl
+
+            nota = " (APROXIMADO: gamma no resolvió a tiempo)" if aproximado else ""
+            # Se marca el aproximado: un análisis posterior no debe mezclar
+            # liquidaciones resueltas de verdad con las estimadas por last_mid.
+            self.journal.registrar(
+                mode=self.mode, strategy=self.strategy, side="SETTLE",
+                price=valor, qty=p["qty"], cash=ingreso,
+                token_id=p.get("token_id"), market_title=p.get("market_title"),
+                outcome_name=self.outcome_name,
+                position_after=0.0, avg_cost_after=p["avg_cost"],
+                pnl=pnl,
+                note="aproximado_last_mid" if aproximado else "resuelto_gamma",
+            )
+            self.log(
+                "sell" if pnl >= 0 else "error",
+                f"Liquidacion de vencimiento: {p['qty']:.2f} contratos a ${valor:.2f} "
+                f"(coste ${p['avg_cost']:.3f}) | PnL: {pnl:+.2f} USDC{nota}"
+            )
+
+        self._pending_settlements = siguen
+
+    async def _refresh_analysis_signal(self, client: httpx.AsyncClient) -> bool:
+        """
+        Consulta /api/summary en el core Node (vía AnalysisClient, cacheado
+        ~2s para no golpearlo en cada ciclo de 5s) y:
+
+          - GATE: si la señal no es favorable (sin edge, régimen HIGH, o
+            /api/summary inalcanzable), pausa el ciclo -- no coloca ni
+            re-cotiza órdenes.
+          - SIZE: si es favorable, ajusta self.current_order_size_usdc según
+            kelly_fraction * kelly_to_usdc_bankroll, con piso en
+            min_order_size_usdc y techo en base_order_size_usdc.
+
+        Devuelve True si el bot debe proceder a operar este ciclo.
+        """
+        if not self.use_analysis_signal:
+            return True
+
+        signal = await self._analysis_client.get_signal(client)
+        self._last_signal = signal
+
+        if not signal.ok:
+            self.log("warning", "Señal de análisis no disponible (¿está corriendo server.js en localhost:8787?). Pausando cotización por seguridad.")
+            return False
+
+        # Para la estrategia Maker, la condición de operar depende de maker_status == "ACTIVE"
+        # Comparación robusta: ignorar mayúsculas/minúsculas y espacios
+        maker_active = (
+            isinstance(signal.maker_status, str)
+            and signal.maker_status.strip().upper() == "ACTIVE"
+        )
+        is_favorable = maker_active if self.strategy == "maker" else signal.favorable
+
+        if not is_favorable:
+            self.log(
+                "info",
+                f"Señal no favorable (canTrade={signal.can_trade}, edge={signal.edge_pct}, "
+                f"maker_status='{signal.maker_status}', estrategia={self.strategy}, régimen={signal.risk_regime}). Sin operar."
+            )
+            return False
+
+        # --- Sizing por Kelly ---
+        if signal.kelly_fraction is not None and signal.kelly_fraction > 0:
+            suggested = signal.kelly_fraction * self.kelly_to_usdc_bankroll
+            sized = max(self.min_order_size_usdc, min(self.base_order_size_usdc, suggested))
+            if abs(sized - self.current_order_size_usdc) > 0.01:
+                self.log(
+                    "info",
+                    f"Ajustando tamaño de orden por Kelly: {self.current_order_size_usdc:.2f} -> {sized:.2f} USDC "
+                    f"(kelly_fraction={signal.kelly_fraction:.4f}, bankroll_ref=${self.kelly_to_usdc_bankroll:.0f})"
+                )
+            self.current_order_size_usdc = sized
+        else:
+            # Sin fracción de Kelly disponible: usa el tamaño base tal cual.
+            self.current_order_size_usdc = self.base_order_size_usdc
+
+        return True
+
     async def _trading_loop(self):
         async with httpx.AsyncClient() as client:
             while self.is_running:
                 try:
+                    # 0. Resolver/rotar la ventana de 15 min vigente (si auto_roll=True)
+                    market_ready = await self._refresh_active_market(client)
+
+                    # Se liquida SIEMPRE, aunque el mercado nuevo no esté listo:
+                    # si se colgara de `market_ready` se perderían resoluciones
+                    # mientras gamma tarda, y el slug viejo caduca.
+                    await self._process_settlements(client)
+
+                    if not market_ready:
+                        await asyncio.sleep(5)
+                        continue
+
+                    # 0b. Consultar el análisis del core Node: gate + size (Kelly)
+                    analysis_ok = await self._refresh_analysis_signal(client)
+                    if not analysis_ok:
+                        await asyncio.sleep(5)
+                        continue
+
                     # 1. Fetch real-time order book from Polymarket CLOB
                     url = f"{self.clob_url}/book?token_id={self.token_id}"
                     response = await client.get(url)
-                    
+
                     if response.status_code != 200:
                         self.log("error", f"Failed to fetch order book: Code {response.status_code}")
                         await asyncio.sleep(5)
                         continue
-                        
+
                     book = response.json()
                     bids = book.get("bids", [])
                     asks = book.get("asks", [])
-                    
+
                     if not bids or not asks:
                         self.log("warning", "Empty order book. Waiting for liquidity...")
                         await asyncio.sleep(5)
                         continue
-                        
+
                     best_bid = float(bids[0]["price"])
                     best_ask = float(asks[0]["price"])
                     mid_price = (best_bid + best_ask) / 2.0
-                    
+                    # Último precio conocido de la ventana: es el respaldo para
+                    # liquidar si gamma no llega a publicar el resultado.
+                    self._last_mid = mid_price
+
                     # 2. Run selected trading strategy
                     if self.mode == "dry_run":
                         await self._run_dry_run_strategy(best_bid, best_ask, mid_price)
                     else:
                         await self._run_live_strategy(best_bid, best_ask, mid_price)
-                        
+
                 except asyncio.CancelledError:
                     break
                 except Exception as e:
                     self.log("error", f"Error in trading loop: {str(e)}")
-                    
+
                 # Trading frequency: poll every 5 seconds
                 await asyncio.sleep(5)
 
     async def _run_dry_run_strategy(self, best_bid: float, best_ask: float, mid_price: float):
         market_spread = best_ask - best_bid
-        
-        # 1. OPTIMIZACIÓN 1: Filtro de Spread Mínimo (Evitar operar cuando el spread es < 0.010 / 1.0%)
+
+        # 1. OPTIMIZACION 1: Filtro de Spread Minimo (Evitar operar cuando el spread es < 0.010 / 1.0%)
         min_required_spread = 0.010
         if market_spread < min_required_spread:
-            self.log("info", f"Spread ajustado ({market_spread:.3f} < {min_required_spread:.3f}). Esperando expansión de liquidez...")
+            self.log("info", f"Spread ajustado ({market_spread:.3f} < {min_required_spread:.3f}). Esperando expansion de liquidez...")
             return
 
-        # 2. OPTIMIZACIÓN 2: Re-cotización Asimétrica por Inventario (Inventory Skew)
-        # Si acumulamos posiciones largas, elevamos la punta vendedora (+0.010) para capturar más spread en la salida
-        inventory_ratio = min(1.0, self.sim_position / (self.order_size_usdc * 3))
+        # 2. OPTIMIZACION 2: Re-cotizacion Asimetrica por Inventario (Inventory Skew)
+        # Si acumulamos posiciones largas, elevamos la punta vendedora (+0.010) para capturar mas spread en la salida
+        #
+        # `sim_position` está en CONTRATOS y `order_size_usdc` en DOLARES, así que
+        # antes se comparaban magnitudes distintas: el tope real salía ~1/precio
+        # veces desplazado (a 0.50 topaba en 1.5 órdenes en vez de 3, y a 0.25 ni
+        # siquiera dejaba colocar una orden entera). Se convierte a contratos.
+        max_position_contracts = (
+            self.current_order_size_usdc * self.max_inventory_orders
+        ) / max(mid_price, 0.01)
+
+        inventory_ratio = min(1.0, self.sim_position / max_position_contracts)
         skew_offset = round(inventory_ratio * 0.010, 3)
 
         spread_val = max(market_spread, mid_price * (self.spread_pct / 100.0))
-        
+
         # --- Check active simulated orders for fills ---
         if self.sim_open_buy_order:
             buy_price = self.sim_open_buy_order["price"]
             if best_ask <= buy_price:
-                fill_price = best_ask
+                # Una orden límite en reposo ejecuta A SU PROPIO PRECIO: es el
+                # vendedor quien cruza contra ella. Rellenar a `best_ask` (que
+                # aquí es <= buy_price) regalaba una mejora de precio que un
+                # maker nunca obtiene, e inflaba el PnL en cada compra.
+                fill_price = buy_price
                 qty = self.sim_open_buy_order["quantity"]
                 cost = qty * fill_price
-                
+
                 if self.sim_balance_usdc >= cost:
                     self.sim_balance_usdc -= cost
                     prev_pos = self.sim_position
                     prev_cost = prev_pos * self.sim_avg_buy_price
-                    
+
                     self.sim_position += qty
                     self.sim_avg_buy_price = (prev_cost + cost) / self.sim_position
-                    
+
                     self.total_sim_trades += 1
                     self.log("buy", f"Simulated BUY Filled: {qty:.2f} YES/NO @ ${fill_price:.2f} | Cost: {cost:.2f} USDC | Avg Cost: ${self.sim_avg_buy_price:.4f}")
+                    # Sin pnl: una compra abre posición, todavía no captura nada.
+                    self.journal.registrar(
+                        mode=self.mode, strategy=self.strategy, side="BUY",
+                        price=fill_price, qty=qty, cash=-cost,
+                        token_id=self.token_id, market_title=self.market_title,
+                        outcome_name=self.outcome_name,
+                        best_bid=best_bid, best_ask=best_ask,
+                        position_after=self.sim_position,
+                        avg_cost_after=self.sim_avg_buy_price,
+                    )
                     self.sim_open_buy_order = None
                 else:
                     self.log("warning", "Insufficient simulated USDC balance to fill buy order! Cancelling order.")
@@ -196,42 +473,64 @@ class PolymarketBot:
         if self.sim_open_sell_order:
             sell_price = self.sim_open_sell_order["price"]
             if best_bid >= sell_price:
-                fill_price = best_bid
+                # Mismo motivo que en la compra: se ejecuta al precio propio.
+                # Rellenar a `best_bid` (>= sell_price) inflaba cada venta.
+                fill_price = sell_price
                 qty = self.sim_open_sell_order["quantity"]
                 revenue = qty * fill_price
-                
+
                 cost_basis = qty * self.sim_avg_buy_price
                 trade_pnl = revenue - cost_basis
-                
+
                 self.sim_balance_usdc += revenue
                 self.sim_position -= qty
                 self.realized_pnl += trade_pnl
                 self.total_sim_trades += 1
-                
+
                 self.log("sell", f"Simulated SELL Filled: {qty:.2f} YES/NO @ ${fill_price:.2f} | Revenue: {revenue:.2f} USDC | PnL: +{trade_pnl:.2f} USDC (Inventory Skew Boost)")
-                
+                # Aquí sí hay margen: es el round-trip contra el coste medio.
+                self.journal.registrar(
+                    mode=self.mode, strategy=self.strategy, side="SELL",
+                    price=fill_price, qty=qty, cash=revenue,
+                    token_id=self.token_id, market_title=self.market_title,
+                    outcome_name=self.outcome_name,
+                    best_bid=best_bid, best_ask=best_ask,
+                    position_after=self.sim_position,
+                    avg_cost_after=self.sim_avg_buy_price,
+                    pnl=trade_pnl,
+                )
+
                 if self.sim_position < 0.01:
                     self.sim_position = 0.0
                     self.sim_avg_buy_price = 0.0
                 self.sim_open_sell_order = None
 
         # --- Place new orders or re-grid with Inventory Skew ---
-        target_buy_price = round(mid_price - (spread_val / 2.0), 3)
-        # Aplicar Inventory Skew a la punta vendedora
-        target_sell_price = round(mid_price + (spread_val / 2.0) + skew_offset, 3)
-        
-        target_buy_price = max(0.01, min(0.98, target_buy_price))
-        target_sell_price = max(0.02, min(0.99, target_sell_price))
-        
+        if self.strategy == "maker":
+            if not self._last_signal or self._last_signal.maker_target_bid is None:
+                self.log("info", "Maker bot status is PAUSED or NO_BUCKET. Cancelling orders and waiting...")
+                self.sim_open_buy_order = None
+                self.sim_open_sell_order = None
+                return
+            target_buy_price = self._last_signal.maker_target_bid
+            target_sell_price = self._last_signal.maker_target_ask
+        else:
+            target_buy_price = round(mid_price - (spread_val / 2.0), 3)
+            # Aplicar Inventory Skew a la punta vendedora
+            target_sell_price = round(mid_price + (spread_val / 2.0) + skew_offset, 3)
+            
+            target_buy_price = max(0.01, min(0.98, target_buy_price))
+            target_sell_price = max(0.02, min(0.99, target_sell_price))
+
         # 1. Manage BUY Order
-        if not self.sim_open_buy_order and self.sim_position < (self.order_size_usdc * 3):
-            qty = self.order_size_usdc / target_buy_price
+        if not self.sim_open_buy_order and self.sim_position < max_position_contracts:
+            qty = self.current_order_size_usdc / target_buy_price
             self.sim_open_buy_order = {
                 "price": target_buy_price,
                 "quantity": qty
             }
             self.log("info", f"Placing Limit BUY: {qty:.2f} contracts @ ${target_buy_price:.2f}")
-            
+
         elif self.sim_open_buy_order:
             existing_price = self.sim_open_buy_order["price"]
             if abs(existing_price - target_buy_price) / existing_price > 0.03:
@@ -240,7 +539,7 @@ class PolymarketBot:
         # 2. Manage SELL Order
         if self.sim_position >= 0.5:
             sell_price_threshold = max(target_sell_price, round(self.sim_avg_buy_price + 0.015, 3))
-            
+
             if not self.sim_open_sell_order:
                 qty = self.sim_position
                 self.sim_open_sell_order = {
@@ -258,24 +557,34 @@ class PolymarketBot:
         """
         Implementation framework for live trading.
         Demonstrates actual logic using Polymarket SDK.
+
+        NOTA: Este bloque sigue siendo un ESQUELETO (el envio real de ordenes
+        esta comentado). Auto-roll de ventana ya funciona incluso en este
+        modo, pero no coloca ordenes reales todavia.
         """
         # Calculate target prices
-        spread_val = mid_price * (self.spread_pct / 100.0)
-        buy_price = round(mid_price - (spread_val / 2.0), 2)
-        sell_price = round(mid_price + (spread_val / 2.0), 2)
-        
-        # Clamp to Polymarket constraints
-        buy_price = max(0.01, min(0.98, buy_price))
-        sell_price = max(0.02, min(0.99, sell_price))
+        if self.strategy == "maker":
+            if not self._last_signal or self._last_signal.maker_target_bid is None:
+                self.log("info", "Maker bot status is PAUSED or NO_BUCKET. No live orders placed.")
+                return
+            buy_price = self._last_signal.maker_target_bid
+            sell_price = self._last_signal.maker_target_ask
+        else:
+            spread_val = mid_price * (self.spread_pct / 100.0)
+            buy_price = round(mid_price - (spread_val / 2.0), 2)
+            sell_price = round(mid_price + (spread_val / 2.0), 2)
+
+            # Clamp to Polymarket constraints
+            buy_price = max(0.01, min(0.98, buy_price))
+            sell_price = max(0.02, min(0.99, sell_price))
 
         self.log("info", f"[LIVE SKELETON] Mid price: ${mid_price:.2f}. Targets -> Buy: ${buy_price:.2f}, Sell: ${sell_price:.2f}")
 
-        # The following block demonstrates how you interact with the CLOB client
-        # to cancel and place orders. It requires the SDK installed.
+        # El bloque de envio real de ordenes sigue comentado a proposito.
         """
         # 1. Fetch current open orders from CLOB
         open_orders = self.clob_client.get_open_orders()
-        
+
         # 2. Cancel orders if they are too far from target prices
         for order in open_orders:
             if order.token_id == self.token_id:
@@ -286,12 +595,13 @@ class PolymarketBot:
                 elif order.side == SELL and abs(order_price - sell_price) > 0.02:
                     self.log("info", f"Cancelling live SELL order ID {order.id}")
                     self.clob_client.cancel_order(order.id)
-                    
+
         # 3. Place new limit orders
         # Note: Must ensure you have token allowance approved for the exchange contract.
-        
+
         # Place BUY order
-        buy_qty = self.order_size_usdc / buy_price
+        # El dimensionado por Kelly también aplica en vivo, no solo en simulación.
+        buy_qty = self.current_order_size_usdc / buy_price
         self.log("info", f"Placing Live Limit BUY: {buy_qty:.2f} contracts @ ${buy_price:.2f}")
         try:
             buy_order = self.clob_client.create_order(
@@ -322,18 +632,22 @@ class PolymarketBot:
             except Exception as e:
                 self.log("error", f"Failed to place live SELL: {str(e)}")
         """
-        
+
     def get_status(self) -> Dict:
         """Returns the current state of the bot for UI updates."""
         return {
             "is_running": self.is_running,
             "mode": self.mode,
             "strategy": self.strategy,
-            "order_size": self.order_size_usdc,
+            "order_size": self.current_order_size_usdc,  # tamaño efectivo tras Kelly
+            "order_size_base": self.base_order_size_usdc,
+            "pending_settlements": len(self._pending_settlements),
             "spread": self.spread_pct,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,
+            "asset": self.asset,
+            "auto_roll": self.auto_roll,
             # Balance/stats
             "usdc_balance": self.sim_balance_usdc,
             "position": self.sim_position,
@@ -342,5 +656,7 @@ class PolymarketBot:
             "total_trades": self.total_sim_trades,
             # Open orders info
             "open_buy_order": self.sim_open_buy_order,
-            "open_sell_order": self.sim_open_sell_order
+            "open_sell_order": self.sim_open_sell_order,
+            # Puente de análisis (Node core)
+            "analysis_signal": (self._last_signal.__dict__ if self._last_signal else None),
         }

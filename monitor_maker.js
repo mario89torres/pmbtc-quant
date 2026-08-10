@@ -1,0 +1,104 @@
+'use strict';
+
+// Vigía del bot maker: sondea /api/bot/status y emite UNA línea por evento
+// real, no por ciclo de sondeo. Pensado para correr bajo el tool Monitor.
+//
+//   node monitor_maker.js
+//
+// Eventos cubiertos (con cobertura de estados terminales, no solo el camino
+// feliz): fill, vela nueva, liquidación al vencimiento, bot detenido/caído,
+// y pérdida de conexión con la API.
+
+const API = 'http://127.0.0.1:8000/api/bot/status';
+const CADA_MS = 5000;
+
+let prev = null;
+let fallosSeguidos = 0;
+// Umbral para no cantar parpadeos de señal: 6 ciclos de 5s = 30s sin señal.
+const CICLOS_PARA_AVISAR = 6;
+let ciclosSinSenal = 0;
+let caidaReportada = false;
+
+const fmt = (n, d = 3) => (n == null ? '?' : Number(n).toFixed(d));
+const hora = () => new Date().toISOString().slice(11, 19);
+
+async function ciclo() {
+  let st;
+  try {
+    const res = await fetch(API, { signal: AbortSignal.timeout(8000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    st = await res.json();
+    fallosSeguidos = 0;
+  } catch (e) {
+    fallosSeguidos++;
+    // Un fallo suelto no se reporta (puede ser el reload de uvicorn); a partir
+    // del tercero seguido (~15s) sí, porque ya es una caída real.
+    if (fallosSeguidos === 3) console.log(`[${hora()}] SIN CONEXION con la API (${e.message}) — reintentando`);
+    prev = null; // al recuperar, no comparar contra un estado stale
+    return;
+  }
+
+  if (!st.is_running) {
+    if (prev && prev.is_running) console.log(`[${hora()}] BOT DETENIDO (pnl final ${fmt(prev.realized_pnl, 2)} USDC, ${prev.total_trades} trades)`);
+    prev = st;
+    return;
+  }
+
+  if (!prev || !prev.is_running) {
+    console.log(`[${hora()}] bot en marcha | ${st.strategy}/${st.mode} | ${st.market_title}`);
+    prev = st;
+    return;
+  }
+
+  // --- vela nueva (rotación de token_id) ---
+  if (prev.token_id !== st.token_id) {
+    console.log(`[${hora()}] VELA NUEVA: ${st.market_title} | inventario ${fmt(st.position, 2)} @ ${fmt(st.avg_buy_price)}`);
+  }
+
+  // --- fill (el contador de trades subió) ---
+  if (st.total_trades > prev.total_trades) {
+    const dPnl = st.realized_pnl - prev.realized_pnl;
+    const lado = st.position > prev.position ? 'COMPRA' : 'VENTA';
+    console.log(
+      `[${hora()}] FILL ${lado} | posicion ${fmt(prev.position, 2)} -> ${fmt(st.position, 2)}` +
+      ` | balance ${fmt(st.usdc_balance, 2)} USDC | pnl acumulado ${fmt(st.realized_pnl, 2)}` +
+      (dPnl !== 0 ? ` (${dPnl >= 0 ? '+' : ''}${fmt(dPnl, 2)} este trade)` : '')
+    );
+  }
+
+  // --- liquidación al vencimiento (cola de pendientes cambió) ---
+  if (st.pending_settlements !== prev.pending_settlements) {
+    if (st.pending_settlements > prev.pending_settlements) {
+      console.log(`[${hora()}] INVENTARIO SIN CUBRIR al cierre de vela: pasa a liquidar (${st.pending_settlements} pendientes)`);
+    } else {
+      console.log(`[${hora()}] LIQUIDACION resuelta | pnl acumulado ${fmt(st.realized_pnl, 2)} USDC | quedan ${st.pending_settlements} pendientes`);
+    }
+  }
+
+  // --- señal de análisis caída (server.js en 8787 inalcanzable) ---
+  // Solo se reporta si la caída AGUANTA. Los parpadeos de unos segundos son un
+  // problema conocido de latencia, no una avería nueva, y avisar de cada uno
+  // llenaba el canal y tapaba los fills, que es lo que hay que ver. Una caída
+  // real (el visor muerto) supera de sobra este umbral y se sigue reportando.
+  const okAhora = Boolean(st.analysis_signal && st.analysis_signal.ok);
+  if (okAhora) {
+    if (caidaReportada) console.log(`[${hora()}] señal de analisis recuperada`);
+    ciclosSinSenal = 0;
+    caidaReportada = false;
+  } else {
+    ciclosSinSenal++;
+    if (ciclosSinSenal >= CICLOS_PARA_AVISAR && !caidaReportada) {
+      caidaReportada = true;
+      console.log(
+        `[${hora()}] SEÑAL DE ANALISIS CAIDA mas de ${(CICLOS_PARA_AVISAR * CADA_MS) / 1000}s ` +
+        `(server.js en :8787) — bot en pausa por seguridad`
+      );
+    }
+  }
+
+  prev = st;
+}
+
+console.log(`[${hora()}] vigia iniciado | sondeando ${API} cada ${CADA_MS / 1000}s`);
+ciclo();
+setInterval(ciclo, CADA_MS);

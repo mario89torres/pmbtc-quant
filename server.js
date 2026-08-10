@@ -14,6 +14,46 @@ const { BUCKET, bucketStart } = require('./src/gamma');
 const PORT = Number(process.env.PMBTC_PORT || 8787);
 const db = open();
 
+// ---- spread capturado por el bot maker -----------------------------------
+//
+// El bot maker (backend Python en :8000) escribe su propio diario en
+// maker_trades.db, con una fila por fill y el resultado en pnl/spread_captured
+// (ver polymarket_bot/backend/trade_journal.js). Es un fichero SQLite
+// independiente de pmbtc.db -- lo abrimos aquí de solo lectura y lo unimos por
+// token_id contra up_token/down_token de cada vela.
+//
+// Se reabre en cada llamada (no se cachea el handle) porque el fichero no
+// existe hasta que el bot hace su primer fill: si se cacheara "no existe" al
+// primer intento, el visor nunca lo encontraría después sin reiniciar.
+const MAKER_DB_PATH = path.join(__dirname, 'polymarket_bot', 'maker_trades.db');
+const BetterSqlite3 = require('better-sqlite3');
+
+function spreadCapturadoPorToken() {
+  if (!fs.existsSync(MAKER_DB_PATH)) return new Map();
+  let mdb;
+  try {
+    mdb = new BetterSqlite3(MAKER_DB_PATH, { readonly: true, fileMustExist: true });
+    // Solo SELL y SETTLE llevan pnl: una BUY abre posición, no captura nada
+    // todavía, y promediarla junto a los cierres diluiría el margen real.
+    const filas = mdb
+      .prepare(
+        `SELECT token_id,
+                COUNT(*) fills,
+                SUM(pnl) pnl,
+                AVG(spread_captured) spreadC
+         FROM maker_trades
+         WHERE token_id IS NOT NULL AND side IN ('SELL','SETTLE')
+         GROUP BY token_id`
+      )
+      .all();
+    return new Map(filas.map((f) => [f.token_id, f]));
+  } catch (e) {
+    return new Map();
+  } finally {
+    if (mdb) mdb.close();
+  }
+}
+
 // ---- consultas ---------------------------------------------------------------
 
 function feedStatus() {
@@ -37,30 +77,64 @@ function feedStatus() {
   return { sources, lastTs: newest || null, live: newest > 0 && Date.now() - newest < 15000 };
 }
 
-function bucketRows() {
+// Memoización con caducidad para los bloques históricos del visor.
+//
+// Node corre en un solo hilo y better-sqlite3 es síncrono, así que una consulta
+// lenta no se limita a hacer esperar a quien la pidió: bloquea el bucle de
+// eventos y deja en cola a TODAS las demás peticiones. Con la calibración
+// recorriendo todos los ticks de todas las velas en cada carga del dashboard,
+// eso era suficiente para que la petición de señal del bot se pasara de su
+// timeout y el bot se pausara solo, sin que nada estuviera roto de verdad.
+//
+// Estos tres bloques son agregados sobre velas ya cerradas: solo cambian cuando
+// cierra una vela, cada 15 minutos. Servirlos con hasta 60s de antigüedad no
+// cambia nada de lo que se ve, y quita del bucle el trabajo que crece con la
+// base. Lo que sí es de tiempo real (feed, sigma, forecast) no se cachea.
+function memoConTtl(fn, ttlMs) {
+  let valor, calculadoEn = 0;
+  return () => {
+    const ahora = Date.now();
+    if (valor !== undefined && ahora - calculadoEn < ttlMs) return valor;
+    valor = fn();
+    calculadoEn = ahora;
+    return valor;
+  };
+}
+const TTL_HISTORICO_MS = 60000;
+
+function bucketRowsSinCache() {
   const rows = db.prepare('SELECT * FROM buckets ORDER BY start_ts DESC').all();
   const cnt = db.prepare('SELECT COUNT(*) c FROM ticks WHERE start_ts=?');
-  return rows.map((b) => ({
-    startTs: b.start_ts,
-    slug: b.slug,
-    question: b.question,
-    refPrice: b.ref_price,
-    finalPrice: b.final_price,
-    outcome: b.outcome,
-    settledUp: b.settled_up,
-    move: b.final_price != null && b.ref_price != null ? b.final_price - b.ref_price : null,
-    ticks: cnt.get(b.start_ts).c,
-    // Calidad del corte: 0ms es un tick exacto; cualquier otra cosa es el vecino
-    // más cercano y el movimiento medido arrastra ese error.
-    refOffsetMs: b.ref_offset_ms,
-    finalOffsetMs: b.final_offset_ms,
-    approx: Boolean(b.ref_offset_ms || b.final_offset_ms),
-    chained: b.ref_source === 'chain' || b.final_source === 'chain',
-    outcomeSource: b.outcome_source,
-  }));
+  const maker = spreadCapturadoPorToken();
+  return rows.map((b) => {
+    // El bot cotiza un solo lado (Up o Down) por vela, así que como mucho uno
+    // de los dos tokens tiene fills; se busca en cualquiera de los dos.
+    const mk = (b.up_token && maker.get(b.up_token)) || (b.down_token && maker.get(b.down_token)) || null;
+    return {
+      startTs: b.start_ts,
+      slug: b.slug,
+      question: b.question,
+      refPrice: b.ref_price,
+      finalPrice: b.final_price,
+      outcome: b.outcome,
+      settledUp: b.settled_up,
+      move: b.final_price != null && b.ref_price != null ? b.final_price - b.ref_price : null,
+      ticks: cnt.get(b.start_ts).c,
+      // Calidad del corte: 0ms es un tick exacto; cualquier otra cosa es el vecino
+      // más cercano y el movimiento medido arrastra ese error.
+      refOffsetMs: b.ref_offset_ms,
+      finalOffsetMs: b.final_offset_ms,
+      approx: Boolean(b.ref_offset_ms || b.final_offset_ms),
+      chained: b.ref_source === 'chain' || b.final_source === 'chain',
+      outcomeSource: b.outcome_source,
+      makerFills: mk ? mk.fills : 0,
+      makerPnl: mk ? mk.pnl : null,
+      makerSpreadC: mk ? mk.spreadC : null,
+    };
+  });
 }
 
-function micro() {
+function microSinCache() {
   const sp = db
     .prepare(
       // "cross" es palabra reservada en SQLite (CROSS JOIN): no vale como alias.
@@ -83,7 +157,7 @@ const PHASES = [
   { key: 'late', label: '< 5 min', min: -Infinity, max: 300 },
 ];
 
-function calibration() {
+function calibrationSinCache() {
   const resolved = db.prepare("SELECT start_ts, outcome FROM buckets WHERE outcome IS NOT NULL").all();
   const q = db.prepare('SELECT t_left, up_bid, up_ask FROM ticks WHERE start_ts=?');
   const acc = new Map(); // `${phase}|${bin}` -> agregado
@@ -121,6 +195,10 @@ function calibration() {
     })),
   };
 }
+
+const bucketRows = memoConTtl(bucketRowsSinCache, TTL_HISTORICO_MS);
+const micro = memoConTtl(microSinCache, TTL_HISTORICO_MS);
+const calibration = memoConTtl(calibrationSinCache, TTL_HISTORICO_MS);
 
 function bucketDetail(startTs) {
   const b = db.prepare('SELECT * FROM buckets WHERE start_ts=?').get(startTs);
@@ -476,6 +554,24 @@ function handle(req, res) {
     return fetchBitcoinNews()
       .then((news) => json(res, { status: 'OK', news }))
       .catch(() => json(res, { status: 'OK', news: getFallbackNews() }));
+  }
+
+  // Lo mismo que /api/summary pero solo con lo que necesita el bot para decidir.
+  // /api/summary recalcula en cada petición la calibración (todos los ticks de
+  // todas las velas resueltas), el agregado de `micro` sobre la tabla entera y
+  // un COUNT por vela: ~1s hoy, y creciendo con la base. El bot lo pedía cada 2s
+  // para leer un único campo, y en los picos se pasaba de su timeout de 3s, con
+  // lo que se marcaba la señal como caída y el bot se pausaba solo. Aquí no se
+  // toca nada histórico, así que el coste no depende del tamaño de la base.
+  if (url.pathname === '/api/signal') {
+    const { sigma, samples, anchor } = sigmaPerSecond(db);
+    return json(res, {
+      feed: feedStatus(),
+      sigma: { perSecond: sigma, samples, anchor, per15min: sigma == null ? null : sigma * Math.sqrt(BUCKET) },
+      currentBucket: bucketStart(),
+      forecast: getLiveForecast(db, sigma),
+      now: Date.now(),
+    });
   }
 
   if (url.pathname === '/api/summary') {
