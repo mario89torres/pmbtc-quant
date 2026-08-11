@@ -150,6 +150,9 @@ class BotStartRequest(BaseModel):
     quote_delta: float = 0.0
     # Ver PolymarketBot.__init__ para por qué es absoluto y no relativo.
     regrid_tolerance: float = 0.03
+    # Gestión de riesgo del inventario. Ver PolymarketBot.__init__.
+    stop_loss_pct: float = 0.15
+    segundos_para_liquidar: float = 300.0
 
 
 # REST Endpoints
@@ -255,6 +258,8 @@ async def start_bot(req: BotStartRequest):
             min_order_size_usdc=req.min_order_size_usdc,
             quote_delta=req.quote_delta,
             regrid_tolerance=req.regrid_tolerance,
+            stop_loss_pct=req.stop_loss_pct,
+            segundos_para_liquidar=req.segundos_para_liquidar,
         )
         
         # Clear log history for the new session

@@ -75,7 +75,7 @@ class AnalysisClient:
     def __init__(
         self,
         base_url: str = "http://localhost:8787",
-        timeout_s: float = 3.0,
+        timeout_s: float = 5.0,
         cache_ttl_s: float = 2.0,
     ):
         self.base_url = base_url.rstrip("/")
@@ -106,7 +106,16 @@ class AnalysisClient:
             resp.raise_for_status()
             payload = resp.json()
         except Exception as e:
-            logger.warning(f"No se pudo leer /api/signal ({e}). Señal marcada como no disponible.")
+            err_str = str(e).strip()
+            err_desc = f"{type(e).__name__}: {err_str}" if err_str else type(e).__name__
+            
+            # Tolerancia / Grace Period de 5s: si hay un parpadeo de red o reinicio rápido,
+            # mantenemos temporalmente la señal previa si era válida.
+            if self._cached is not None and self._cached.ok and (now - self._cached_at) < 5.0:
+                logger.warning(f"Fallo temporal leyendo /api/signal ({err_desc}). Mantenimiento temporal por tolerancia de red.")
+                return self._cached
+
+            logger.warning(f"No se pudo leer /api/signal ({err_desc}). Señal marcada como no disponible.")
             signal = AnalysisSignal(ok=False)
             self._cached = signal
             self._cached_at = now

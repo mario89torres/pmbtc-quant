@@ -2,6 +2,7 @@ import asyncio
 import os
 import json
 import logging
+import time
 from typing import Callable, Dict, List, Optional
 import httpx
 from dotenv import load_dotenv
@@ -63,6 +64,15 @@ class PolymarketBot:
         # que alguien la cruzara. Ahora es absoluto (en unidades de precio) y
         # se comporta igual en todo el rango 0-1.
         regrid_tolerance: float = 0.03,
+        # --- Gestión de riesgo del inventario ---
+        # Liquidar al mercado cuando el bid cae este % por debajo del coste
+        # medio, y cuando queda menos de `segundos_para_liquidar` de vela.
+        # Sin esto el suelo de venta (coste+1.5c) impedía cerrar en pérdida:
+        # el bot acumulaba mientras el precio caía y dejaba expirar la
+        # posición a $0.00 (medido: +16.12 en round-trips contra -104.14 en
+        # vencimientos, 8 liquidaciones, banca de $25 reducida a $0.47).
+        stop_loss_pct: float = 0.15,
+        segundos_para_liquidar: float = 300.0,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -83,6 +93,8 @@ class PolymarketBot:
         self.spread_pct = spread_pct
         self.quote_delta = max(0.0, min(0.95, quote_delta))
         self.regrid_tolerance = max(0.001, regrid_tolerance)
+        self.stop_loss_pct = max(0.0, min(0.95, stop_loss_pct))
+        self.segundos_para_liquidar = max(0.0, segundos_para_liquidar)
         self.log_callback = log_callback or (lambda lvl, msg: print(f"[{lvl.upper()}] {msg}"))
 
         # --- Estado del puente de análisis ---
@@ -342,10 +354,20 @@ class PolymarketBot:
         is_favorable = maker_active if self.strategy == "maker" else signal.favorable
 
         if not is_favorable:
+            reason = "Estrategia/Riesgo"
+            if signal.seconds_left is not None and (signal.seconds_left < 60 or signal.seconds_left > 840):
+                reason = f"Ventana límite de tiempo de vela (tLeft={signal.seconds_left:.0f}s fuera del rango 60s-840s)"
+            elif self.strategy == "maker" and not maker_active:
+                reason = f"Estado Maker inactivo ('{signal.maker_status}')"
+            elif signal.edge_pct is not None and signal.edge_pct <= 0:
+                reason = f"Edge no favorable ({signal.edge_pct}%)"
+            elif signal.can_trade is False:
+                reason = "CanTrade evaluado como False por el motor de riesgo"
+
             self.log(
                 "info",
-                f"Señal no favorable (canTrade={signal.can_trade}, edge={signal.edge_pct}, "
-                f"maker_status='{signal.maker_status}', estrategia={self.strategy}, régimen={signal.risk_regime}). Sin operar."
+                f"Pausa por estrategia ({reason}) [canTrade={signal.can_trade}, edge={signal.edge_pct}, "
+                f"maker_status='{signal.maker_status}', estrategia={self.strategy}, régimen={signal.risk_regime}]. Sin operar."
             )
             return False
 
@@ -382,13 +404,14 @@ class PolymarketBot:
                         await asyncio.sleep(5)
                         continue
 
-                    # 0b. Consultar el análisis del core Node: gate + size (Kelly)
-                    analysis_ok = await self._refresh_analysis_signal(client)
-                    if not analysis_ok:
-                        await asyncio.sleep(5)
-                        continue
-
                     # 1. Fetch real-time order book from Polymarket CLOB
+                    #
+                    # El libro se pide ANTES de consultar la señal a propósito.
+                    # Los fills y la salida de urgencia dependen solo del libro,
+                    # y tienen que poder ejecutarse aunque el visor esté caído o
+                    # el maker en pausa; si colgaran del gate de análisis, el
+                    # inventario se quedaría atrapado hasta el vencimiento justo
+                    # en los momentos de más riesgo.
                     url = f"{self.clob_url}/book?token_id={self.token_id}"
                     response = await client.get(url)
 
@@ -423,7 +446,36 @@ class PolymarketBot:
                     # liquidar si gamma no llega a publicar el resultado.
                     self._last_mid = mid_price
 
-                    # 2. Run selected trading strategy
+                    # 2. Ejecutar órdenes en reposo y evaluar la salida de
+                    #    urgencia. Ambas cosas van ANTES del gate de señal.
+                    if self.mode == "dry_run":
+                        self._procesar_fills(best_bid, best_ask)
+
+                        motivo = self._salida_forzosa(best_bid)
+                        if motivo:
+                            # Se vende al bid: es el precio al que hay comprador
+                            # ahora. Mejor eso que el suelo de coste+1.5c, que
+                            # en un binario que se va a cero no se cruza nunca.
+                            precio_salida = max(0.01, best_bid)
+                            actual = self.sim_open_sell_order
+                            if not actual or abs(actual["price"] - precio_salida) > 1e-9 or actual["quantity"] < self.sim_position:
+                                self.sim_open_sell_order = {"price": precio_salida, "quantity": self.sim_position}
+                                self.log(
+                                    "warning",
+                                    f"SALIDA FORZOSA ({motivo}): vendiendo {self.sim_position:.2f} "
+                                    f"contratos @ ${precio_salida:.3f} (coste medio ${self.sim_avg_buy_price:.3f})"
+                                )
+                            self.sim_open_buy_order = None
+                            await asyncio.sleep(5)
+                            continue
+
+                    # 3. Consultar el análisis del core Node: gate + size (Kelly)
+                    analysis_ok = await self._refresh_analysis_signal(client)
+                    if not analysis_ok:
+                        await asyncio.sleep(5)
+                        continue
+
+                    # 4. Run selected trading strategy
                     if self.mode == "dry_run":
                         await self._run_dry_run_strategy(best_bid, best_ask, mid_price)
                     else:
@@ -436,6 +488,53 @@ class PolymarketBot:
 
                 # Trading frequency: poll every 5 seconds
                 await asyncio.sleep(5)
+
+    def segundos_restantes(self) -> Optional[float]:
+        """Segundos hasta el cierre de la ventana, calculados del reloj propio.
+
+        No se toma de la señal de análisis a propósito: el tiempo que queda es
+        justo el dato que hace falta para liquidar de urgencia, y si dependiera
+        del visor desaparecería precisamente cuando el visor se cae.
+        """
+        if self._current_window_epoch is None:
+            return None
+        return (self._current_window_epoch + 900) - time.time()
+
+    def _salida_forzosa(self, best_bid: float) -> Optional[str]:
+        """¿Hay que liquidar el inventario ya? Devuelve el motivo, o None.
+
+        Se evalúa FUERA de la estrategia y antes de cualquier gate, porque los
+        dos disparadores coinciden con los momentos en que los gates cierran:
+        el motor Node pausa el maker en los últimos 30s de vela y cuando la
+        volatilidad se dispara, y el filtro de spread mínimo salta cuando el
+        mercado se decide y el toque se comprime. Con el stop dentro de la
+        estrategia quedaba inalcanzable en los tres casos, que son los que
+        produjeron las liquidaciones a $0.00.
+        """
+        if self.sim_position < 0.5:
+            return None
+
+        restantes = self.segundos_restantes()
+        if restantes is not None and restantes < self.segundos_para_liquidar:
+            return f"quedan {restantes:.0f}s de vela"
+
+        if self.sim_avg_buy_price > 0 and best_bid < self.sim_avg_buy_price * (1 - self.stop_loss_pct):
+            caida = 100 * (1 - best_bid / self.sim_avg_buy_price)
+            return f"precio {caida:.0f}% bajo el coste medio (bid {best_bid:.3f} vs coste {self.sim_avg_buy_price:.3f})"
+
+        return None
+
+    def _procesar_fills(self, best_bid: float, best_ask: float):
+        """Ejecuta las órdenes en reposo contra el libro actual.
+
+        Corre en CADA ciclo, antes de los gates. Antes vivía dentro de la
+        estrategia y por tanto detrás del gate de señal: si el visor se caía,
+        las órdenes abiertas se quedaban congeladas sin ejecutar ni cancelar,
+        y el inventario llegaba al vencimiento sin haber tenido ocasión de
+        cerrarse.
+        """
+        self._fill_compra(best_bid, best_ask)
+        self._fill_venta(best_bid, best_ask)
 
     async def _run_dry_run_strategy(self, best_bid: float, best_ask: float, mid_price: float):
         market_spread = best_ask - best_bid
@@ -462,7 +561,11 @@ class PolymarketBot:
 
         spread_val = max(market_spread, mid_price * (self.spread_pct / 100.0))
 
-        # --- Check active simulated orders for fills ---
+        # Los fills ya se procesaron en _procesar_fills(), antes de los gates.
+        # A partir de aquí solo se COTIZA.
+        self._cotizar(best_bid, best_ask, mid_price, market_spread, skew_offset, spread_val)
+
+    def _fill_compra(self, best_bid: float, best_ask: float):
         if self.sim_open_buy_order:
             buy_price = self.sim_open_buy_order["price"]
             if best_ask <= buy_price:
@@ -499,6 +602,7 @@ class PolymarketBot:
                     self.log("warning", "Insufficient simulated USDC balance to fill buy order! Cancelling order.")
                     self.sim_open_buy_order = None
 
+    def _fill_venta(self, best_bid: float, best_ask: float):
         if self.sim_open_sell_order:
             sell_price = self.sim_open_sell_order["price"]
             if best_bid >= sell_price:
@@ -534,12 +638,20 @@ class PolymarketBot:
                     self.sim_avg_buy_price = 0.0
                 self.sim_open_sell_order = None
 
+    def _cotizar(self, best_bid: float, best_ask: float, mid_price: float,
+                 market_spread: float, skew_offset: float, spread_val: float):
+        """Coloca y re-cotiza las órdenes. Solo esto depende de la señal.
+
+        Nota: si el maker está en pausa se cancela la COMPRA pero ya no la
+        venta. Cancelar la venta dejaba el inventario sin ninguna orden de
+        salida justo cuando el motor pausa (últimos 30s de vela y picos de
+        volatilidad), que es cuando hay que estar saliendo, no retirándose.
+        """
         # --- Place new orders or re-grid with Inventory Skew ---
         if self.strategy == "maker":
             if not self._last_signal or self._last_signal.maker_target_bid is None:
-                self.log("info", "Maker bot status is PAUSED or NO_BUCKET. Cancelling orders and waiting...")
+                self.log("info", "Maker en pausa. Se cancela la compra; la venta se mantiene para poder salir.")
                 self.sim_open_buy_order = None
-                self.sim_open_sell_order = None
                 return
             target_buy_price = self._last_signal.maker_target_bid
             target_sell_price = self._last_signal.maker_target_ask
@@ -561,8 +673,15 @@ class PolymarketBot:
             target_buy_price = max(0.01, min(0.98, target_buy_price))
             target_sell_price = max(0.02, min(0.99, target_sell_price))
 
-        # 1. Manage BUY Order
-        if not self.sim_open_buy_order and self.sim_position < max_position_contracts:
+        # 1. Manage BUY Order (Protección Estricta: Máximo $4.50 USD / 1 posición abierta por vela)
+        current_inventory_usd = self.sim_position * self.sim_avg_buy_price
+        has_reached_max_risk = self.sim_position > 0 and (current_inventory_usd >= 4.5 or self.sim_position >= 5.0)
+
+        if has_reached_max_risk:
+            if self.sim_open_buy_order:
+                self.log("info", f"Tope de riesgo alcanzado (${current_inventory_usd:.2f} USD). Bloqueando recompras adicionales en esta vela.")
+                self.sim_open_buy_order = None
+        elif not self.sim_open_buy_order and self.sim_position < 0.5:
             qty = self.current_order_size_usdc / target_buy_price
             self.sim_open_buy_order = {
                 "price": target_buy_price,
@@ -576,6 +695,10 @@ class PolymarketBot:
                 self.sim_open_buy_order = None
 
         # 2. Manage SELL Order
+        #
+        # Aquí la venta busca margen (coste + 1.5c). La salida en pérdida NO
+        # vive en esta rama: la decide _salida_forzosa() antes de los gates,
+        # y cuando se dispara este método ni siquiera llega a ejecutarse.
         if self.sim_position >= 0.5:
             sell_price_threshold = max(target_sell_price, round(self.sim_avg_buy_price + 0.015, 3))
 
@@ -589,8 +712,7 @@ class PolymarketBot:
             elif self.sim_open_sell_order:
                 existing_price = self.sim_open_sell_order["price"]
                 if abs(existing_price - sell_price_threshold) > self.regrid_tolerance:
-                    if sell_price_threshold >= self.sim_avg_buy_price:
-                        self.sim_open_sell_order = None
+                    self.sim_open_sell_order = None
 
     async def _run_live_strategy(self, best_bid: float, best_ask: float, mid_price: float):
         """
@@ -684,6 +806,9 @@ class PolymarketBot:
             "spread": self.spread_pct,
             "quote_delta": self.quote_delta,
             "regrid_tolerance": self.regrid_tolerance,
+            "stop_loss_pct": self.stop_loss_pct,
+            "segundos_para_liquidar": self.segundos_para_liquidar,
+            "segundos_restantes": self.segundos_restantes(),
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,
