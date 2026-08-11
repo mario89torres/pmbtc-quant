@@ -18,6 +18,10 @@ let fallosSeguidos = 0;
 const CICLOS_PARA_AVISAR = 6;
 let ciclosSinSenal = 0;
 let caidaReportada = false;
+// Solo se canta el fill que mueve al menos esto, y cada escalón de PnL.
+const UMBRAL_FILL = 0.50;
+const PASO_PNL = 1.0;
+let escalonPnl = null;
 
 const fmt = (n, d = 3) => (n == null ? '?' : Number(n).toFixed(d));
 const hora = () => new Date().toISOString().slice(11, 19);
@@ -55,16 +59,34 @@ async function ciclo() {
     console.log(`[${hora()}] VELA NUEVA: ${st.market_title} | inventario ${fmt(st.position, 2)} @ ${fmt(st.avg_buy_price)}`);
   }
 
-  // --- fill (el contador de trades subió) ---
+  // --- fill relevante ---
+  // Con el ciclo del bot a 1s hay un fill cada pocos segundos, y cantarlos
+  // todos ahoga las señales que sí importan. Solo se reporta el fill cuyo
+  // resultado supera el umbral, y por separado cada vez que el PnL acumulado
+  // cruza otro múltiplo de PASO_PNL, que es lo que da la tendencia sin ruido.
   if (st.total_trades > prev.total_trades) {
     const dPnl = st.realized_pnl - prev.realized_pnl;
-    const lado = st.position > prev.position ? 'COMPRA' : 'VENTA';
+    if (Math.abs(dPnl) >= UMBRAL_FILL) {
+      const lado = st.position > prev.position ? 'COMPRA' : 'VENTA';
+      console.log(
+        `[${hora()}] FILL ${lado} destacado | posicion ${fmt(prev.position, 2)} -> ${fmt(st.position, 2)}` +
+        ` | ${dPnl >= 0 ? '+' : ''}${fmt(dPnl, 2)} este trade | pnl acumulado ${fmt(st.realized_pnl, 2)}`
+      );
+    }
+  }
+
+  // Con Math.floor sobre un PnL negativo el escalón es la cota INFERIOR, no
+  // el umbral que se acaba de cruzar: al pasar de -4.43 a -5.60 anunciaba
+  // "cruza -6.00". Se reporta el sentido y el valor real, sin inventar umbral.
+  const escalonAhora = Math.floor(st.realized_pnl / PASO_PNL);
+  if (escalonPnl !== null && escalonAhora !== escalonPnl) {
+    const sentido = escalonAhora < escalonPnl ? 'baja de' : 'sube de';
     console.log(
-      `[${hora()}] FILL ${lado} | posicion ${fmt(prev.position, 2)} -> ${fmt(st.position, 2)}` +
-      ` | balance ${fmt(st.usdc_balance, 2)} USDC | pnl acumulado ${fmt(st.realized_pnl, 2)}` +
-      (dPnl !== 0 ? ` (${dPnl >= 0 ? '+' : ''}${fmt(dPnl, 2)} este trade)` : '')
+      `[${hora()}] PnL ${sentido} ${fmt(escalonPnl * PASO_PNL, 2)} -> ${fmt(st.realized_pnl, 2)} USDC` +
+      ` | balance ${fmt(st.usdc_balance, 2)} | ${st.total_trades} trades`
     );
   }
+  escalonPnl = escalonAhora;
 
   // --- liquidación al vencimiento (cola de pendientes cambió) ---
   if (st.pending_settlements !== prev.pending_settlements) {
