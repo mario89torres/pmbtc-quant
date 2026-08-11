@@ -193,8 +193,12 @@ function renderOrderbook(book) {
     
     // Calculates mid price
     if (bids.length > 0 && asks.length > 0) {
-        const bestBid = parseFloat(bids[0].price);
-        const bestAsk = parseFloat(asks[0].price);
+        // CLOB ordena los dos lados de PEOR a MEJOR (bids ascendente, asks
+        // descendente), así que bids[0]/asks[0] daban el peor precio de cada
+        // lado y el "spread" mostrado aquí era el ancho completo del libro
+        // (p.ej. 98c) en vez del toque real (1c). Mismo fallo que tenía bot.py.
+        const bestBid = Math.max(...bids.map((b) => parseFloat(b.price)));
+        const bestAsk = Math.min(...asks.map((a) => parseFloat(a.price)));
         const midPrice = (bestBid + bestAsk) / 2.0;
         midPriceDisplay.textContent = `$${midPrice.toFixed(2)}`;
         

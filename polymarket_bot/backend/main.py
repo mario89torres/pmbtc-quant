@@ -145,6 +145,11 @@ class BotStartRequest(BaseModel):
     analysis_base_url: str = "http://localhost:8787"
     kelly_to_usdc_bankroll: float = 25.0
     min_order_size_usdc: float = 1.0
+    # Solo aplica a strategy="maker". Ver PolymarketBot.__init__ para el
+    # respaldo empírico de por qué 0.30 es el punto elegido cuando se activa.
+    quote_delta: float = 0.0
+    # Ver PolymarketBot.__init__ para por qué es absoluto y no relativo.
+    regrid_tolerance: float = 0.03
 
 
 # REST Endpoints
@@ -248,6 +253,8 @@ async def start_bot(req: BotStartRequest):
             analysis_base_url=req.analysis_base_url,
             kelly_to_usdc_bankroll=req.kelly_to_usdc_bankroll,
             min_order_size_usdc=req.min_order_size_usdc,
+            quote_delta=req.quote_delta,
+            regrid_tolerance=req.regrid_tolerance,
         )
         
         # Clear log history for the new session

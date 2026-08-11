@@ -46,6 +46,23 @@ class PolymarketBot:
         analysis_base_url: str = "http://localhost:8787",
         kelly_to_usdc_bankroll: float = 25.0,  # capital de referencia sobre el que se aplica kelly_fraction
         min_order_size_usdc: float = 1.0,      # piso de tamaño cuando Kelly sugiere algo pequeño pero positivo
+        # Cuánto mejorar el bid del toque hacia el ask, como fracción del spread
+        # (0 = en el toque, 1 = casi cruzando). Solo aplica a strategy="maker".
+        # maker_inside_spread.js midió el barrido sobre 568k trades reales: en
+        # el toque el margen por fill es mejor pero los fills son escasos; en
+        # delta=0.30 el ROI se mantiene positivo en ambos escenarios de caja
+        # (+0.84% presupuesto ilimitado, +3.02% con banca real) y ya se captura
+        # flujo que en el toque no llega a cruzar nunca.
+        quote_delta: float = 0.0,
+        # Cuánto puede moverse el precio objetivo antes de cancelar y
+        # re-cotizar la orden de reposo. Antes era relativo (3% del precio
+        # existente), que se rompe cerca de los extremos: al 3% de un precio
+        # de $0.01 son $0.0003 de margen, así que en un libro delgado con el
+        # toque en 0.01/0.99 (visto en producción) CUALQUIER micro-tick
+        # cancelaba la orden, y nunca llegaba a descansar lo suficiente para
+        # que alguien la cruzara. Ahora es absoluto (en unidades de precio) y
+        # se comporta igual en todo el rango 0-1.
+        regrid_tolerance: float = 0.03,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -64,6 +81,8 @@ class PolymarketBot:
         self.strategy = strategy
         self.order_size_usdc = order_size_usdc
         self.spread_pct = spread_pct
+        self.quote_delta = max(0.0, min(0.95, quote_delta))
+        self.regrid_tolerance = max(0.001, regrid_tolerance)
         self.log_callback = log_callback or (lambda lvl, msg: print(f"[{lvl.upper()}] {msg}"))
 
         # --- Estado del puente de análisis ---
@@ -387,8 +406,18 @@ class PolymarketBot:
                         await asyncio.sleep(5)
                         continue
 
-                    best_bid = float(bids[0]["price"])
-                    best_ask = float(asks[0]["price"])
+                    # CLOB devuelve los dos lados ordenados de PEOR a MEJOR:
+                    # `bids` ascendente y `asks` descendente, así que el mejor
+                    # precio de cada lado es el ÚLTIMO elemento, no el primero.
+                    # Leyendo [0] se tomaba el peor de cada lado (0.01 / 0.99 en
+                    # un libro cuyo toque real era 0.97 / 0.98), con lo que el
+                    # bot creía ver un spread de 98 centavos que no existía:
+                    # cotizaba en los extremos y su condición de fill
+                    # (best_ask <= mi_bid) no se cumplía nunca. Esa es la causa
+                    # de que no entrara una sola operación en ~100 velas.
+                    # Se toma max/min en vez de [-1] para no depender del orden.
+                    best_bid = max(float(b["price"]) for b in bids)
+                    best_ask = min(float(a["price"]) for a in asks)
                     mid_price = (best_bid + best_ask) / 2.0
                     # Último precio conocido de la ventana: es el respaldo para
                     # liquidar si gamma no llega a publicar el resultado.
@@ -514,6 +543,16 @@ class PolymarketBot:
                 return
             target_buy_price = self._last_signal.maker_target_bid
             target_sell_price = self._last_signal.maker_target_ask
+            # El core Node cotiza siempre en el toque exacto (delta=0), que es
+            # el punto de peor probabilidad de fill: solo cruza si un taker
+            # vende justo a ese precio. Nudge simétrico hacia el spread para
+            # capturar flujo que antes no llegaba a cruzar. Con quote_delta=0
+            # (default) esto es un no-op y el comportamiento no cambia.
+            if self.quote_delta > 0:
+                spread_now = max(0.0, best_ask - best_bid)
+                nudge = self.quote_delta * spread_now
+                target_buy_price = round(min(target_buy_price + nudge, best_ask - 0.001), 3)
+                target_sell_price = round(max(target_sell_price - nudge, best_bid + 0.001), 3)
         else:
             target_buy_price = round(mid_price - (spread_val / 2.0), 3)
             # Aplicar Inventory Skew a la punta vendedora
@@ -533,7 +572,7 @@ class PolymarketBot:
 
         elif self.sim_open_buy_order:
             existing_price = self.sim_open_buy_order["price"]
-            if abs(existing_price - target_buy_price) / existing_price > 0.03:
+            if abs(existing_price - target_buy_price) > self.regrid_tolerance:
                 self.sim_open_buy_order = None
 
         # 2. Manage SELL Order
@@ -549,7 +588,7 @@ class PolymarketBot:
                 self.log("info", f"Placing Limit SELL (Inventory Skew): {qty:.2f} contracts @ ${sell_price_threshold:.2f} (Avg Cost: ${self.sim_avg_buy_price:.2f})")
             elif self.sim_open_sell_order:
                 existing_price = self.sim_open_sell_order["price"]
-                if abs(existing_price - sell_price_threshold) / existing_price > 0.03:
+                if abs(existing_price - sell_price_threshold) > self.regrid_tolerance:
                     if sell_price_threshold >= self.sim_avg_buy_price:
                         self.sim_open_sell_order = None
 
@@ -643,6 +682,8 @@ class PolymarketBot:
             "order_size_base": self.base_order_size_usdc,
             "pending_settlements": len(self._pending_settlements),
             "spread": self.spread_pct,
+            "quote_delta": self.quote_delta,
+            "regrid_tolerance": self.regrid_tolerance,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,
