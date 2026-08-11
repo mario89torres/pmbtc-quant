@@ -80,9 +80,13 @@ async function ciclo() {
   // "cruza -6.00". Se reporta el sentido y el valor real, sin inventar umbral.
   const escalonAhora = Math.floor(st.realized_pnl / PASO_PNL);
   if (escalonPnl !== null && escalonAhora !== escalonPnl) {
-    const sentido = escalonAhora < escalonPnl ? 'baja de' : 'sube de';
+    // Se informa de dónde venía y a dónde va con los valores REALES. Derivar
+    // el punto de partida del escalón (escalon * PASO) daba una cifra falsa:
+    // con floor sobre negativos, un PnL de -6.40 tiene escalón -7, y el aviso
+    // decía "baja de -7.00" cuando nunca había estado en -7.
+    const sentido = st.realized_pnl < prev.realized_pnl ? 'baja' : 'sube';
     console.log(
-      `[${hora()}] PnL ${sentido} ${fmt(escalonPnl * PASO_PNL, 2)} -> ${fmt(st.realized_pnl, 2)} USDC` +
+      `[${hora()}] PnL ${sentido}: ${fmt(prev.realized_pnl, 2)} -> ${fmt(st.realized_pnl, 2)} USDC` +
       ` | balance ${fmt(st.usdc_balance, 2)} | ${st.total_trades} trades`
     );
   }
