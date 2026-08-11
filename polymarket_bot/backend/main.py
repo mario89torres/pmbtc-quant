@@ -155,6 +155,8 @@ class BotStartRequest(BaseModel):
     segundos_para_liquidar: float = 300.0
     # Ver PolymarketBot.__init__: es el termino dominante del PnL simulado.
     poll_interval_s: float = 1.0
+    # Solo para strategy="pair": margen minimo exigido al par Up+Down.
+    margen_minimo_par: float = 0.005
 
 
 # REST Endpoints
@@ -263,6 +265,7 @@ async def start_bot(req: BotStartRequest):
             stop_loss_pct=req.stop_loss_pct,
             segundos_para_liquidar=req.segundos_para_liquidar,
             poll_interval_s=req.poll_interval_s,
+            margen_minimo_par=req.margen_minimo_par,
         )
         
         # Clear log history for the new session

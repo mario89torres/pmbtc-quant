@@ -86,6 +86,9 @@ class PolymarketBot:
         # temporal en las pruebas: una prueba unitaria escribió una venta
         # ficticia de -1.00 USDC en el diario real y hubo que borrarla a mano.
         journal_path: Optional[str] = None,
+        # Margen mínimo exigido al par Up+Down para entrar (strategy="pair").
+        # 0.005 = solo si las dos patas juntas cuestan <= $0.995.
+        margen_minimo_par: float = 0.005,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -142,6 +145,34 @@ class PolymarketBot:
         # Diario persistente. Los contadores de arriba se pierden al reiniciar;
         # esto es lo que permite analizar después qué spread se capturó.
         self.journal = TradeJournal(journal_path) if journal_path else TradeJournal()
+
+        # --- Estado del maker de PARES (strategy="pair") ---
+        #
+        # En un binario Up + Down = 1 al vencimiento, siempre. Si se compran
+        # las dos patas por menos de $1 en total, el beneficio está cerrado y
+        # no depende de la dirección: una pata paga $1 y la otra $0.
+        #
+        # Esto es lo que el maker de un solo lado no podía hacer. Aquel
+        # compraba Up y necesitaba que subiera; aquí el resultado es indiferente
+        # mientras el par entre por debajo de $1.
+        #
+        # El riesgo NO es direccional sino de ejecución: que entre una pata y
+        # la otra no. Eso deja una posición desnuda, y es lo único que hay que
+        # gestionar. pair_maker.js lo midió sobre datos reales: el par salía a
+        # $1.0131 de media y solo el 34% costaba menos de $1, con 3.79s de
+        # hueco entre patas. Por eso se exige margen y se corta la pata suelta.
+        self.token_id_up: Optional[str] = None
+        self.token_id_down: Optional[str] = None
+        self.par_pos_up = 0.0
+        self.par_pos_down = 0.0
+        self.par_coste_up = 0.0    # USDC gastados en la pata Up
+        self.par_coste_down = 0.0  # USDC gastados en la pata Down
+        self.par_orden_up: Optional[Dict] = None
+        self.par_orden_down: Optional[Dict] = None
+        # Solo se cotiza si el par entra por debajo de 1 - este margen. Cubre
+        # el coste de deshacer una pata suelta; sin él se entra en pares de
+        # beneficio nulo cuyo riesgo de ejecución no está pagado.
+        self.margen_minimo_par = margen_minimo_par
 
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
@@ -227,12 +258,44 @@ class PolymarketBot:
             self._current_slug = info["slug"]
             self.market_title = info["market_title"]
             self.token_id = info["token_id_up"] if self.outcome_name == "Up" else info["token_id_down"]
+            # El maker de pares necesita las DOS patas, no solo la del lado
+            # configurado. Se guardan antes de sobrescribir nada.
+            token_up_anterior, token_down_anterior = self.token_id_up, self.token_id_down
+            self.token_id_up = info["token_id_up"]
+            self.token_id_down = info["token_id_down"]
 
             # Al rotar de ventana, cancela cualquier orden simulada pendiente
             # de la ventana anterior: no tiene sentido arrastrar posición de
             # un mercado que ya cerró.
             self.sim_open_buy_order = None
             self.sim_open_sell_order = None
+            self.par_orden_up = None
+            self.par_orden_down = None
+
+            # El par que quede vivo se liquida contra el resultado real: la
+            # pata ganadora paga $1 por contrato y la perdedora $0. Con las dos
+            # patas emparejadas el cobro es exactamente la cantidad, gane quien
+            # gane; el descuadre entre patas es la parte que sí queda expuesta.
+            if anterior_epoch is not None and (self.par_pos_up > 1e-9 or self.par_pos_down > 1e-9):
+                self._pending_settlements.append({
+                    "tipo": "par",
+                    "slug": anterior_slug,
+                    "epoch": anterior_epoch,
+                    "qty_up": self.par_pos_up,
+                    "qty_down": self.par_pos_down,
+                    "coste_total": self.par_coste_up + self.par_coste_down,
+                    "last_mid": self._last_mid,
+                    "intentos": 0,
+                    "token_id": token_up_anterior,
+                    "market_title": self.market_title,
+                })
+                self.log(
+                    "warning",
+                    f"Ventana cerrada con par vivo: {self.par_pos_up:.2f} Up / {self.par_pos_down:.2f} Down "
+                    f"(coste total ${self.par_coste_up + self.par_coste_down:.2f}). Pendiente de liquidar."
+                )
+                self.par_pos_up = self.par_pos_down = 0.0
+                self.par_coste_up = self.par_coste_down = 0.0
 
             # El inventario que quede al cierre NO se arrastra: ese contrato
             # resolvió a 0 o a 1. Se encola para liquidarlo contra el resultado
@@ -295,6 +358,49 @@ class PolymarketBot:
             resultado = None
             if p["slug"]:
                 resultado = await fetch_resolution_async(client, p["slug"])
+
+            # --- Liquidación de un PAR -------------------------------------
+            # Aquí no hay "valor del contrato": cada pata cobra por separado,
+            # $1 la ganadora y $0 la perdedora. Con las patas emparejadas el
+            # ingreso es la cantidad exacta gane quien gane, que es justo lo
+            # que hace que el par no tenga riesgo direccional.
+            if p.get("tipo") == "par":
+                if resultado is None:
+                    if p["intentos"] < self.settlement_max_intentos:
+                        siguen.append(p)
+                        continue
+                    # Sin resolución: el emparejado cobra 1 igualmente, y del
+                    # descuadre no se sabe nada, así que se valora a 0. Es la
+                    # hipótesis conservadora y queda marcada como aproximada.
+                    emparejado = min(p["qty_up"], p["qty_down"])
+                    ingreso = emparejado
+                    aprox_par = True
+                else:
+                    ingreso = p["qty_up"] if resultado == "Up" else p["qty_down"]
+                    aprox_par = False
+
+                pnl = ingreso - p["coste_total"]
+                self.sim_balance_usdc += ingreso
+                self.realized_pnl += pnl
+                self.log(
+                    "sell" if pnl >= 0 else "error",
+                    f"Liquidacion de PAR ({resultado or 'sin resolver'}): "
+                    f"{p['qty_up']:.2f} Up / {p['qty_down']:.2f} Down | coste ${p['coste_total']:.2f} "
+                    f"-> ingreso ${ingreso:.2f} | PnL {pnl:+.2f} USDC"
+                    + (" (APROXIMADO)" if aprox_par else "")
+                )
+                self.journal.registrar(
+                    mode=self.mode, strategy=self.strategy, side="SETTLE",
+                    price=(ingreso / max(p["qty_up"] + p["qty_down"], 1e-9)),
+                    qty=p["qty_up"] + p["qty_down"], cash=ingreso,
+                    token_id=p.get("token_id"), market_title=p.get("market_title"),
+                    outcome_name=resultado,
+                    position_after=0.0,
+                    avg_cost_after=p["coste_total"] / max(p["qty_up"] + p["qty_down"], 1e-9),
+                    pnl=pnl,
+                    note="par_aproximado" if aprox_par else "par_resuelto_gamma",
+                )
+                continue
 
             if resultado is not None:
                 gano = (resultado == self.outcome_name)
@@ -418,6 +524,16 @@ class PolymarketBot:
                         await asyncio.sleep(self.poll_interval_s)
                         continue
 
+                    # El maker de pares necesita los DOS libros y no depende de
+                    # la señal direccional del core (el par gana o pierde por
+                    # su coste, no por hacia dónde vaya el precio), así que
+                    # tiene su propia rama antes del gate de análisis.
+                    if self.strategy == "pair":
+                        if self.mode == "dry_run":
+                            await self._run_pair_strategy(client)
+                        await asyncio.sleep(self.poll_interval_s)
+                        continue
+
                     # 1. Fetch real-time order book from Polymarket CLOB
                     #
                     # El libro se pide ANTES de consultar la señal a propósito.
@@ -493,6 +609,216 @@ class PolymarketBot:
 
                 # Trading frequency: poll every 5 seconds
                 await asyncio.sleep(self.poll_interval_s)
+
+    async def _leer_libro(self, client: httpx.AsyncClient, token_id: str):
+        """Devuelve (best_bid, best_ask) del token, o None si no hay libro."""
+        try:
+            r = await client.get(f"{self.clob_url}/book?token_id={token_id}")
+            if r.status_code != 200:
+                return None
+            libro = r.json()
+            bids, asks = libro.get("bids", []), libro.get("asks", [])
+            if not bids or not asks:
+                return None
+            # CLOB ordena de PEOR a MEJOR; se toma max/min para no depender
+            # del orden (mismo motivo que en el bucle principal).
+            return (max(float(b["price"]) for b in bids),
+                    min(float(a["price"]) for a in asks))
+        except Exception:
+            return None
+
+    def _fill_par(self, lado: str, best_bid: float, best_ask: float):
+        """Ejecuta la orden en reposo de una pata si el mercado la cruza."""
+        orden = self.par_orden_up if lado == "Up" else self.par_orden_down
+        if not orden:
+            return
+        if best_ask > orden["price"]:
+            return
+
+        precio = orden["price"]          # ejecuta a su propio precio, como maker
+        qty = orden["quantity"]
+        coste = qty * precio
+        if self.sim_balance_usdc < coste:
+            self.log("warning", f"Sin saldo para la pata {lado}. Cancelando.")
+            if lado == "Up":
+                self.par_orden_up = None
+            else:
+                self.par_orden_down = None
+            return
+
+        self.sim_balance_usdc -= coste
+        if lado == "Up":
+            self.par_pos_up += qty
+            self.par_coste_up += coste
+            self.par_orden_up = None
+        else:
+            self.par_pos_down += qty
+            self.par_coste_down += coste
+            self.par_orden_down = None
+        self.total_sim_trades += 1
+
+        emparejado = min(self.par_pos_up, self.par_pos_down)
+        self.log("buy", f"PATA {lado} llena: {qty:.2f} @ ${precio:.3f} | "
+                        f"par {self.par_pos_up:.2f}/{self.par_pos_down:.2f} (emparejado {emparejado:.2f})")
+        self.journal.registrar(
+            mode=self.mode, strategy=self.strategy, side="BUY",
+            price=precio, qty=qty, cash=-coste,
+            token_id=self.token_id_up if lado == "Up" else self.token_id_down,
+            market_title=self.market_title, outcome_name=lado,
+            best_bid=best_bid, best_ask=best_ask,
+            position_after=self.par_pos_up if lado == "Up" else self.par_pos_down,
+            avg_cost_after=precio,
+            note=f"pata_{lado.lower()}",
+        )
+
+    def _vender_pata_suelta(self, lado: str, best_bid: float, best_ask: float, motivo: str):
+        """Deshace el descuadre entre patas cruzando el spread.
+
+        Un par completo no necesita salida: cobra $1 gane quien gane. Lo que sí
+        hay que cerrar es la parte SIN emparejar, que es exposición direccional
+        pura — exactamente el riesgo que esta estrategia existe para evitar.
+        """
+        exceso = (self.par_pos_up - self.par_pos_down) if lado == "Up" else (self.par_pos_down - self.par_pos_up)
+        if exceso <= 1e-9:
+            return
+        precio = max(0.01, best_bid)
+        ingreso = exceso * precio
+
+        if lado == "Up":
+            coste_unit = self.par_coste_up / max(self.par_pos_up, 1e-9)
+            self.par_pos_up -= exceso
+            self.par_coste_up -= exceso * coste_unit
+        else:
+            coste_unit = self.par_coste_down / max(self.par_pos_down, 1e-9)
+            self.par_pos_down -= exceso
+            self.par_coste_down -= exceso * coste_unit
+
+        pnl = ingreso - exceso * coste_unit
+        self.sim_balance_usdc += ingreso
+        self.realized_pnl += pnl
+        self.total_sim_trades += 1
+        self.log(
+            "sell" if pnl >= 0 else "error",
+            f"PATA SUELTA {lado} cerrada ({motivo}): {exceso:.2f} @ ${precio:.3f} "
+            f"(coste ${coste_unit:.3f}) | PnL {pnl:+.2f} USDC"
+        )
+        self.journal.registrar(
+            mode=self.mode, strategy=self.strategy, side="SELL",
+            price=precio, qty=exceso, cash=ingreso,
+            token_id=self.token_id_up if lado == "Up" else self.token_id_down,
+            market_title=self.market_title, outcome_name=lado,
+            best_bid=best_bid, best_ask=best_ask,
+            position_after=self.par_pos_up if lado == "Up" else self.par_pos_down,
+            avg_cost_after=coste_unit, pnl=pnl,
+            note=f"pata_suelta: {motivo}",
+        )
+
+    async def _run_pair_strategy(self, client: httpx.AsyncClient):
+        """Maker de dos lados sobre el par Up+Down.
+
+        La idea: Up + Down = 1 al vencimiento SIEMPRE. Si se compran las dos
+        patas por menos de $1 juntas, el beneficio queda cerrado y no depende
+        de hacia dónde vaya bitcoin. Es la diferencia de fondo con el maker de
+        un solo lado, que solo ganaba si el precio subía y por eso acababa
+        siendo una apuesta direccional con relación riesgo/beneficio de 1:5.
+        """
+        if not self.token_id_up or not self.token_id_down:
+            return
+
+        libro_up = await self._leer_libro(client, self.token_id_up)
+        libro_down = await self._leer_libro(client, self.token_id_down)
+        if libro_up is None or libro_down is None:
+            return
+        bid_up, ask_up = libro_up
+        bid_down, ask_down = libro_down
+        self._last_mid = (bid_up + ask_up) / 2.0
+
+        # 1. Ejecutar lo que el mercado haya cruzado.
+        self._fill_par("Up", bid_up, ask_up)
+        self._fill_par("Down", bid_down, ask_down)
+
+        restantes = self.segundos_restantes()
+        cerrando = restantes is not None and restantes < self.segundos_para_liquidar
+
+        # 2. El descuadre entre patas es exposición direccional: se cierra.
+        if abs(self.par_pos_up - self.par_pos_down) > 0.01:
+            lado = "Up" if self.par_pos_up > self.par_pos_down else "Down"
+            b, a = (bid_up, ask_up) if lado == "Up" else (bid_down, ask_down)
+            # Se completa el par si todavía sale a cuenta; si no, se corta.
+            coste_medio_emparejado = (
+                (self.par_coste_up + self.par_coste_down) / max(min(self.par_pos_up, self.par_pos_down), 1e-9)
+                if min(self.par_pos_up, self.par_pos_down) > 0 else 0.0
+            )
+            otro_ask = ask_down if lado == "Up" else ask_up
+            coste_unit = (self.par_coste_up / max(self.par_pos_up, 1e-9)) if lado == "Up" else (self.par_coste_down / max(self.par_pos_down, 1e-9))
+            if not cerrando and coste_unit + otro_ask <= 1.0 - self.margen_minimo_par:
+                # Completar cruzando el spread sigue dejando el par bajo $1.
+                self._completar_par(lado, otro_ask, bid_up, ask_up, bid_down, ask_down)
+            else:
+                self._vender_pata_suelta(lado, b, a, "cerrando ventana" if cerrando else "par ya no sale a cuenta")
+
+        if cerrando:
+            self.par_orden_up = self.par_orden_down = None
+            return
+
+        # 3. Cotizar las dos patas, solo si el par entra con margen.
+        objetivo_up = round(bid_up + self.quote_delta * max(0.0, ask_up - bid_up), 3)
+        objetivo_down = round(bid_down + self.quote_delta * max(0.0, ask_down - bid_down), 3)
+        coste_par = objetivo_up + objetivo_down
+
+        if coste_par > 1.0 - self.margen_minimo_par:
+            if self.par_orden_up or self.par_orden_down:
+                self.par_orden_up = self.par_orden_down = None
+            return
+
+        comprometido = self.par_coste_up + self.par_coste_down
+        if comprometido >= self.current_order_size_usdc * self.max_inventory_orders:
+            return
+
+        qty = self.current_order_size_usdc / max(coste_par, 0.01)
+        for lado, precio in (("Up", objetivo_up), ("Down", objetivo_down)):
+            actual = self.par_orden_up if lado == "Up" else self.par_orden_down
+            if actual and abs(actual["price"] - precio) <= self.regrid_tolerance:
+                continue
+            orden = {"price": precio, "quantity": qty}
+            if lado == "Up":
+                self.par_orden_up = orden
+            else:
+                self.par_orden_down = orden
+        self.log("info", f"Par cotizado: Up ${objetivo_up:.3f} + Down ${objetivo_down:.3f} = "
+                         f"${coste_par:.3f} (margen {100*(1-coste_par):.2f}c) x{qty:.2f}")
+
+    def _completar_par(self, lado_sobrante: str, ask_otro: float,
+                       bid_up: float, ask_up: float, bid_down: float, ask_down: float):
+        """Compra la pata que falta CRUZANDO el spread para cerrar el par."""
+        falta = "Down" if lado_sobrante == "Up" else "Up"
+        exceso = abs(self.par_pos_up - self.par_pos_down)
+        coste = exceso * ask_otro
+        if self.sim_balance_usdc < coste:
+            return
+        self.sim_balance_usdc -= coste
+        if falta == "Up":
+            self.par_pos_up += exceso
+            self.par_coste_up += coste
+        else:
+            self.par_pos_down += exceso
+            self.par_coste_down += coste
+        self.total_sim_trades += 1
+        total = self.par_coste_up + self.par_coste_down
+        emparejado = min(self.par_pos_up, self.par_pos_down)
+        self.log("buy", f"Par COMPLETADO comprando {falta} a mercado: {exceso:.2f} @ ${ask_otro:.3f} | "
+                        f"coste del par ${total / max(emparejado, 1e-9):.4f}")
+        self.journal.registrar(
+            mode=self.mode, strategy=self.strategy, side="BUY",
+            price=ask_otro, qty=exceso, cash=-coste,
+            token_id=self.token_id_up if falta == "Up" else self.token_id_down,
+            market_title=self.market_title, outcome_name=falta,
+            best_bid=bid_up if falta == "Up" else bid_down,
+            best_ask=ask_up if falta == "Up" else ask_down,
+            position_after=self.par_pos_up if falta == "Up" else self.par_pos_down,
+            avg_cost_after=ask_otro,
+            note="completar_par",
+        )
 
     def segundos_restantes(self) -> Optional[float]:
         """Segundos hasta el cierre de la ventana, calculados del reloj propio.
@@ -870,6 +1196,14 @@ class PolymarketBot:
             "segundos_para_liquidar": self.segundos_para_liquidar,
             "segundos_restantes": self.segundos_restantes(),
             "poll_interval_s": self.poll_interval_s,
+            # --- Maker de pares ---
+            "margen_minimo_par": self.margen_minimo_par,
+            "par_pos_up": self.par_pos_up,
+            "par_pos_down": self.par_pos_down,
+            "par_emparejado": min(self.par_pos_up, self.par_pos_down),
+            "par_coste_total": self.par_coste_up + self.par_coste_down,
+            "par_orden_up": self.par_orden_up,
+            "par_orden_down": self.par_orden_down,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,
