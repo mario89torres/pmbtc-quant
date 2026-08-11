@@ -82,6 +82,10 @@ class PolymarketBot:
         # sobre 568k operaciones es de 0.2c. Un maker real re-cotiza en
         # milisegundos; este handicap es del simulador, no de la estrategia.
         poll_interval_s: float = 1.0,
+        # Ruta del diario. Se expone para poder apuntarlo a un fichero
+        # temporal en las pruebas: una prueba unitaria escribió una venta
+        # ficticia de -1.00 USDC en el diario real y hubo que borrarla a mano.
+        journal_path: Optional[str] = None,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -137,7 +141,7 @@ class PolymarketBot:
 
         # Diario persistente. Los contadores de arriba se pierden al reiniciar;
         # esto es lo que permite analizar después qué spread se capturó.
-        self.journal = TradeJournal()
+        self.journal = TradeJournal(journal_path) if journal_path else TradeJournal()
 
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
