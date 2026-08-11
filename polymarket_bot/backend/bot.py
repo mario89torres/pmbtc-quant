@@ -677,7 +677,20 @@ class PolymarketBot:
         current_inventory_usd = self.sim_position * self.sim_avg_buy_price
         has_reached_max_risk = self.sim_position > 0 and (current_inventory_usd >= 4.5 or self.sim_position >= 5.0)
 
-        if has_reached_max_risk:
+        # Dentro de la ventana de liquidación no se abren posiciones nuevas.
+        # Sin esto el bot entraba en un bucle que sangraba: _salida_forzosa()
+        # solo actúa con inventario, así que al quedar plano volvía a comprar
+        # cerca del ask, y al ciclo siguiente la propia salida forzosa lo
+        # vendía al bid. Comprar y vender el mismo lote con 10s de diferencia
+        # regala el spread en cada vuelta (medido: -0.48 y -0.19 seguidos).
+        restantes = self.segundos_restantes()
+        en_ventana_de_cierre = restantes is not None and restantes < self.segundos_para_liquidar
+        if en_ventana_de_cierre:
+            if self.sim_open_buy_order:
+                self.sim_open_buy_order = None
+            if self.sim_position < 0.5:
+                self.log("info", f"Ventana de cierre ({restantes:.0f}s): no se abren posiciones nuevas.")
+        elif has_reached_max_risk:
             if self.sim_open_buy_order:
                 self.log("info", f"Tope de riesgo alcanzado (${current_inventory_usd:.2f} USD). Bloqueando recompras adicionales en esta vela.")
                 self.sim_open_buy_order = None
