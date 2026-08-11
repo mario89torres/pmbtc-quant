@@ -109,7 +109,14 @@
                         <!-- Strategy Dropdown -->
                         <div class="input-field">
                             <label for="select-strategy">Trading Strategy</label>
+                            <!-- "maker" faltaba aquí, así que arrancar desde esta
+                                 interfaz daba siempre "grid" — que en estos
+                                 mercados no opera nunca, porque su gate exige
+                                 canTrade=True y el edge suele ser negativo.
+                                 Va primero y por defecto: es la estrategia que
+                                 se está evaluando. -->
                             <select id="select-strategy">
+                                <option value="maker" selected>Maker (cotiza en el toque, guiado por el core)</option>
                                 <option value="grid">Grid Market Making (Spread Provider)</option>
                                 <option value="trend" disabled>Trend Momentum (Follower) [Locked]</option>
                             </select>

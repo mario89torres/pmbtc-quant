@@ -56,21 +56,42 @@ function spreadCapturadoPorToken() {
 
 // ---- consultas ---------------------------------------------------------------
 
-function feedStatus() {
-  const rows = db
-    .prepare('SELECT source, COUNT(*) n, MIN(ts) a, MAX(ts) b FROM underlying GROUP BY source')
+// El COUNT/MIN por fuente recorre las ~1.4M filas de `underlying` enteras:
+// 540ms por llamada, y creciendo. feedStatus() corre en CADA petición de
+// /api/signal y /api/summary, así que con el bot pidiendo señal cada 2s eso
+// solo ya come medio núcleo del único hilo de Node, y las peticiones se
+// encolan unas detrás de otras hasta pasarse del timeout del bot.
+//
+// Se separa en dos: el volumen histórico (conteo, primer ts) cambia despacio y
+// se cachea; el último precio y su ts son lookups por índice (0-4ms) y siguen
+// leyéndose frescos en cada llamada, que es lo que decide el flag `live`.
+const CACHE_VOLUMEN_MS = 30000;
+let volumenPorFuente = null;
+let volumenCalculadoEn = 0;
+
+function volumenFeed() {
+  const ahora = Date.now();
+  if (volumenPorFuente && ahora - volumenCalculadoEn < CACHE_VOLUMEN_MS) return volumenPorFuente;
+  volumenPorFuente = db
+    .prepare('SELECT source, COUNT(*) n, MIN(ts) a FROM underlying GROUP BY source')
     .all();
-  const sources = rows.map((r) => {
-    const spanMin = (r.b - r.a) / 60000;
+  volumenCalculadoEn = ahora;
+  return volumenPorFuente;
+}
+
+function feedStatus() {
+  const ultimo = db.prepare('SELECT price, ts FROM underlying WHERE source=? ORDER BY ts DESC LIMIT 1');
+  const sources = volumenFeed().map((r) => {
+    const u = ultimo.get(r.source);
+    const lastTs = u?.ts ?? null;
+    const spanMin = lastTs ? (lastTs - r.a) / 60000 : 0;
     return {
       source: r.source,
       ticks: r.n,
       spanMin,
       coverage: spanMin > 0 ? r.n / (spanMin * 60) : null,
-      lastTs: r.b,
-      lastPrice: db
-        .prepare('SELECT price FROM underlying WHERE source=? ORDER BY ts DESC LIMIT 1')
-        .get(r.source)?.price ?? null,
+      lastTs,
+      lastPrice: u?.price ?? null,
     };
   });
   const newest = Math.max(0, ...sources.map((s) => s.lastTs || 0));
@@ -87,9 +108,9 @@ function feedStatus() {
 // timeout y el bot se pausara solo, sin que nada estuviera roto de verdad.
 //
 // Estos tres bloques son agregados sobre velas ya cerradas: solo cambian cuando
-// cierra una vela, cada 15 minutos. Servirlos con hasta 60s de antigüedad no
-// cambia nada de lo que se ve, y quita del bucle el trabajo que crece con la
-// base. Lo que sí es de tiempo real (feed, sigma, forecast) no se cachea.
+// cierra una vela, cada 15 minutos. Servirlos con antigüedad no cambia nada de
+// lo que se ve, y quita del bucle el trabajo que crece con la base. Lo que sí
+// es de tiempo real (feed, sigma, forecast) no se cachea.
 function memoConTtl(fn, ttlMs) {
   let valor, calculadoEn = 0;
   return () => {
@@ -100,7 +121,10 @@ function memoConTtl(fn, ttlMs) {
     return valor;
   };
 }
-const TTL_HISTORICO_MS = 60000;
+// 5 min: la calibración ya tarda ~2.9s y crece con la base, así que recalcularla
+// cada minuto significaba bloquear el bucle 2.9s de cada 60. Una vela dura 15
+// min, de modo que ni siquiera hay dato nuevo que mostrar antes de eso.
+const TTL_HISTORICO_MS = 5 * 60 * 1000;
 
 function bucketRowsSinCache() {
   const rows = db.prepare('SELECT * FROM buckets ORDER BY start_ts DESC').all();
