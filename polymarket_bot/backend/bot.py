@@ -73,6 +73,15 @@ class PolymarketBot:
         # vencimientos, 8 liquidaciones, banca de $25 reducida a $0.47).
         stop_loss_pct: float = 0.15,
         segundos_para_liquidar: float = 300.0,
+        # Cada cuánto se re-cotiza y se comprueban los fills. Era 5s fijos, y
+        # ahí está el término dominante del PnL: con la orden en reposo 5s
+        # mientras el mercado se mueve, el 73% de las compras se ejecutaba POR
+        # ENCIMA del ask (4.91c de media, 28c la peor) y el 92% de las ventas
+        # por debajo del bid (4.73c). Son ~9.6c de sangrado por round-trip en
+        # un mercado de 1c de spread, cuando la selección adversa REAL medida
+        # sobre 568k operaciones es de 0.2c. Un maker real re-cotiza en
+        # milisegundos; este handicap es del simulador, no de la estrategia.
+        poll_interval_s: float = 1.0,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -95,6 +104,7 @@ class PolymarketBot:
         self.regrid_tolerance = max(0.001, regrid_tolerance)
         self.stop_loss_pct = max(0.0, min(0.95, stop_loss_pct))
         self.segundos_para_liquidar = max(0.0, segundos_para_liquidar)
+        self.poll_interval_s = max(0.25, poll_interval_s)
         self.log_callback = log_callback or (lambda lvl, msg: print(f"[{lvl.upper()}] {msg}"))
 
         # --- Estado del puente de análisis ---
@@ -401,7 +411,7 @@ class PolymarketBot:
                     await self._process_settlements(client)
 
                     if not market_ready:
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(self.poll_interval_s)
                         continue
 
                     # 1. Fetch real-time order book from Polymarket CLOB
@@ -417,7 +427,7 @@ class PolymarketBot:
 
                     if response.status_code != 200:
                         self.log("error", f"Failed to fetch order book: Code {response.status_code}")
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(self.poll_interval_s)
                         continue
 
                     book = response.json()
@@ -426,7 +436,7 @@ class PolymarketBot:
 
                     if not bids or not asks:
                         self.log("warning", "Empty order book. Waiting for liquidity...")
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(self.poll_interval_s)
                         continue
 
                     # CLOB devuelve los dos lados ordenados de PEOR a MEJOR:
@@ -466,13 +476,13 @@ class PolymarketBot:
                                     f"contratos @ ${precio_salida:.3f} (coste medio ${self.sim_avg_buy_price:.3f})"
                                 )
                             self.sim_open_buy_order = None
-                            await asyncio.sleep(5)
+                            await asyncio.sleep(self.poll_interval_s)
                             continue
 
                     # 3. Consultar el análisis del core Node: gate + size (Kelly)
                     analysis_ok = await self._refresh_analysis_signal(client)
                     if not analysis_ok:
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(self.poll_interval_s)
                         continue
 
                     # 4. Run selected trading strategy
@@ -487,7 +497,7 @@ class PolymarketBot:
                     self.log("error", f"Error in trading loop: {str(e)}")
 
                 # Trading frequency: poll every 5 seconds
-                await asyncio.sleep(5)
+                await asyncio.sleep(self.poll_interval_s)
 
     def segundos_restantes(self) -> Optional[float]:
         """Segundos hasta el cierre de la ventana, calculados del reloj propio.
@@ -822,6 +832,7 @@ class PolymarketBot:
             "stop_loss_pct": self.stop_loss_pct,
             "segundos_para_liquidar": self.segundos_para_liquidar,
             "segundos_restantes": self.segundos_restantes(),
+            "poll_interval_s": self.poll_interval_s,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,

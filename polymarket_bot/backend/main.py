@@ -153,6 +153,8 @@ class BotStartRequest(BaseModel):
     # Gestión de riesgo del inventario. Ver PolymarketBot.__init__.
     stop_loss_pct: float = 0.15
     segundos_para_liquidar: float = 300.0
+    # Ver PolymarketBot.__init__: es el termino dominante del PnL simulado.
+    poll_interval_s: float = 1.0
 
 
 # REST Endpoints
@@ -260,6 +262,7 @@ async def start_bot(req: BotStartRequest):
             regrid_tolerance=req.regrid_tolerance,
             stop_loss_pct=req.stop_loss_pct,
             segundos_para_liquidar=req.segundos_para_liquidar,
+            poll_interval_s=req.poll_interval_s,
         )
         
         # Clear log history for the new session
