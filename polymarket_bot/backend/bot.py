@@ -173,6 +173,13 @@ class PolymarketBot:
         # el coste de deshacer una pata suelta; sin él se entra en pares de
         # beneficio nulo cuyo riesgo de ejecución no está pagado.
         self.margen_minimo_par = margen_minimo_par
+        # Contadores de la única pregunta que decide si la estrategia sirve.
+        # El edge teórico es 1.02c por par completo, y cada pata que entra sola
+        # cuesta ~1c la resuelvas como la resuelvas (completar al ask o cortar
+        # al bid). Así que la viabilidad es la proporción entre ambas cosas, no
+        # el precio: hacen falta bastantes más pares que patas sueltas.
+        self.par_completos = 0
+        self.par_patas_sueltas = 0
 
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
@@ -634,6 +641,7 @@ class PolymarketBot:
             return
         if best_ask > orden["price"]:
             return
+        emparejado_antes = min(self.par_pos_up, self.par_pos_down)
 
         precio = orden["price"]          # ejecuta a su propio precio, como maker
         qty = orden["quantity"]
@@ -658,6 +666,10 @@ class PolymarketBot:
         self.total_sim_trades += 1
 
         emparejado = min(self.par_pos_up, self.par_pos_down)
+        # Un par se cuenta cuando la pata que entra empareja con la contraria,
+        # que es el único caso en que el edge se materializa.
+        if emparejado > emparejado_antes + 0.01:
+            self.par_completos += 1
         self.log("buy", f"PATA {lado} llena: {qty:.2f} @ ${precio:.3f} | "
                         f"par {self.par_pos_up:.2f}/{self.par_pos_down:.2f} (emparejado {emparejado:.2f})")
         self.journal.registrar(
@@ -694,6 +706,7 @@ class PolymarketBot:
             self.par_coste_down -= exceso * coste_unit
 
         pnl = ingreso - exceso * coste_unit
+        self.par_patas_sueltas += 1
         self.sim_balance_usdc += ingreso
         self.realized_pnl += pnl
         self.total_sim_trades += 1
@@ -741,21 +754,34 @@ class PolymarketBot:
         cerrando = restantes is not None and restantes < self.segundos_para_liquidar
 
         # 2. El descuadre entre patas es exposición direccional: se cierra.
+        #
+        # Cuál de las dos salidas conviene NO se decide contra un umbral
+        # absoluto sino comparando las dos pérdidas, que es el error que tenía
+        # antes: exigir que el par completado bajara de $1 hacía que se cortara
+        # casi siempre, y cortar suele ser MÁS caro que completar.
+        #
+        #   completar -> se paga el ask de la otra pata y se cobra $1
+        #                pérdida = (coste_pata + ask_otra) - 1
+        #   cortar    -> se vende la pata al bid
+        #                pérdida = coste_pata - bid_propio
+        #
+        # Con Up comprado a 0.96, Down al ask 0.05 y Up al bid 0.93:
+        # completar pierde 1c y cortar pierde 3c. Se elige el mal menor.
         if abs(self.par_pos_up - self.par_pos_down) > 0.01:
             lado = "Up" if self.par_pos_up > self.par_pos_down else "Down"
             b, a = (bid_up, ask_up) if lado == "Up" else (bid_down, ask_down)
-            # Se completa el par si todavía sale a cuenta; si no, se corta.
-            coste_medio_emparejado = (
-                (self.par_coste_up + self.par_coste_down) / max(min(self.par_pos_up, self.par_pos_down), 1e-9)
-                if min(self.par_pos_up, self.par_pos_down) > 0 else 0.0
-            )
             otro_ask = ask_down if lado == "Up" else ask_up
             coste_unit = (self.par_coste_up / max(self.par_pos_up, 1e-9)) if lado == "Up" else (self.par_coste_down / max(self.par_pos_down, 1e-9))
-            if not cerrando and coste_unit + otro_ask <= 1.0 - self.margen_minimo_par:
-                # Completar cruzando el spread sigue dejando el par bajo $1.
+
+            perdida_completar = (coste_unit + otro_ask) - 1.0
+            perdida_cortar = coste_unit - max(0.01, b)
+
+            if not cerrando and perdida_completar < perdida_cortar:
                 self._completar_par(lado, otro_ask, bid_up, ask_up, bid_down, ask_down)
             else:
-                self._vender_pata_suelta(lado, b, a, "cerrando ventana" if cerrando else "par ya no sale a cuenta")
+                motivo = ("cerrando ventana" if cerrando
+                          else f"cortar pierde {100*perdida_cortar:.2f}c vs completar {100*perdida_completar:.2f}c")
+                self._vender_pata_suelta(lado, b, a, motivo)
 
         if cerrando:
             self.par_orden_up = self.par_orden_down = None
@@ -1204,6 +1230,8 @@ class PolymarketBot:
             "par_coste_total": self.par_coste_up + self.par_coste_down,
             "par_orden_up": self.par_orden_up,
             "par_orden_down": self.par_orden_down,
+            "par_completos": self.par_completos,
+            "par_patas_sueltas": self.par_patas_sueltas,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,
