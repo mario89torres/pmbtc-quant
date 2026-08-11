@@ -463,19 +463,10 @@ class PolymarketBot:
 
                         motivo = self._salida_forzosa(best_bid)
                         if motivo:
-                            # Se vende al bid: es el precio al que hay comprador
-                            # ahora. Mejor eso que el suelo de coste+1.5c, que
-                            # en un binario que se va a cero no se cruza nunca.
-                            precio_salida = max(0.01, best_bid)
-                            actual = self.sim_open_sell_order
-                            if not actual or abs(actual["price"] - precio_salida) > 1e-9 or actual["quantity"] < self.sim_position:
-                                self.sim_open_sell_order = {"price": precio_salida, "quantity": self.sim_position}
-                                self.log(
-                                    "warning",
-                                    f"SALIDA FORZOSA ({motivo}): vendiendo {self.sim_position:.2f} "
-                                    f"contratos @ ${precio_salida:.3f} (coste medio ${self.sim_avg_buy_price:.3f})"
-                                )
-                            self.sim_open_buy_order = None
+                            # Se ejecuta YA, cruzando el spread. Dejarla como
+                            # orden en reposo hacía que persiguiera al precio
+                            # sin alcanzarlo. Ver _vender_al_mercado().
+                            self._vender_al_mercado(best_bid, best_ask, motivo)
                             await asyncio.sleep(self.poll_interval_s)
                             continue
 
@@ -611,6 +602,48 @@ class PolymarketBot:
                 else:
                     self.log("warning", "Insufficient simulated USDC balance to fill buy order! Cancelling order.")
                     self.sim_open_buy_order = None
+
+    def _vender_al_mercado(self, best_bid: float, best_ask: float, motivo: str):
+        """Cierra el inventario CRUZANDO el spread, sin esperar contrapartida.
+
+        Una salida de urgencia no puede ser una orden límite en reposo: en un
+        mercado que cae, cada ciclo la orden se coloca al bid de ese momento y
+        al ciclo siguiente el bid ya está por debajo, así que la condición de
+        ejecución (best_bid >= precio) no se cumple nunca y la orden persigue
+        al precio sin alcanzarlo. Medido: stop en 0.538 que acabó ejecutando a
+        0.470 (-1.03 USDC) porque solo se llenó cuando el precio dejó de caer.
+
+        Un stop real toma liquidez: se vende al bid vigente y se acabó.
+        """
+        qty = self.sim_position
+        if qty <= 0:
+            return
+        fill_price = max(0.01, best_bid)
+        revenue = qty * fill_price
+        trade_pnl = revenue - qty * self.sim_avg_buy_price
+
+        self.sim_balance_usdc += revenue
+        self.sim_position = 0.0
+        self.realized_pnl += trade_pnl
+        self.total_sim_trades += 1
+        self.sim_open_sell_order = None
+        self.sim_open_buy_order = None
+
+        self.log(
+            "sell" if trade_pnl >= 0 else "error",
+            f"SALIDA FORZOSA ({motivo}): vendidos {qty:.2f} contratos @ ${fill_price:.3f} "
+            f"(coste medio ${self.sim_avg_buy_price:.3f}) | PnL {trade_pnl:+.2f} USDC"
+        )
+        self.journal.registrar(
+            mode=self.mode, strategy=self.strategy, side="SELL",
+            price=fill_price, qty=qty, cash=revenue,
+            token_id=self.token_id, market_title=self.market_title,
+            outcome_name=self.outcome_name,
+            best_bid=best_bid, best_ask=best_ask,
+            position_after=0.0, avg_cost_after=self.sim_avg_buy_price,
+            pnl=trade_pnl, note=f"salida_forzosa: {motivo}",
+        )
+        self.sim_avg_buy_price = 0.0
 
     def _fill_venta(self, best_bid: float, best_ask: float):
         if self.sim_open_sell_order:
