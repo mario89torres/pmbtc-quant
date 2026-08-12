@@ -160,6 +160,8 @@ class BotStartRequest(BaseModel):
     # Fills por operaciones REALES del mercado en vez de por cruces del libro.
     # Ver PolymarketBot.__init__: sin esto el par no puede completarse nunca.
     usar_flujo_real: bool = True
+    # Espera a la segunda pata antes de deshacer el descuadre (pair).
+    segundos_gracia_par: float = 12.0
 
 
 # REST Endpoints
@@ -270,6 +272,7 @@ async def start_bot(req: BotStartRequest):
             poll_interval_s=req.poll_interval_s,
             margen_minimo_par=req.margen_minimo_par,
             usar_flujo_real=req.usar_flujo_real,
+            segundos_gracia_par=req.segundos_gracia_par,
         )
         
         # Clear log history for the new session

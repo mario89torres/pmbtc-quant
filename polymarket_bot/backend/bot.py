@@ -93,6 +93,13 @@ class PolymarketBot:
         # (data-api) en vez de con cruces del libro. Ver el comentario extenso
         # en el bloque de estado: sin esto el par no puede completarse nunca.
         usar_flujo_real: bool = True,
+        # Cuánto se espera a que llegue la segunda pata antes de deshacer el
+        # descuadre. Cortarlo en el mismo ciclo garantiza que NUNCA se complete
+        # un par: pair_maker.js midió 3.79s de hueco medio entre patas sobre
+        # datos reales, así que hay que darle margen. Durante la espera hay
+        # exposición direccional, y por eso el periodo es corto y el stop y la
+        # ventana de cierre siguen mandando por encima.
+        segundos_gracia_par: float = 12.0,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -206,6 +213,9 @@ class PolymarketBot:
         self.condition_id: Optional[str] = None
         self._ultimo_trade_ts = 0
         self.usar_flujo_real = usar_flujo_real
+        self.segundos_gracia_par = max(0.0, segundos_gracia_par)
+        # Instante en que apareció el descuadre actual entre patas. None = no hay.
+        self._descuadre_desde: Optional[float] = None
 
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
@@ -918,7 +928,14 @@ class PolymarketBot:
         #
         # Con Up comprado a 0.96, Down al ask 0.05 y Up al bid 0.93:
         # completar pierde 1c y cortar pierde 3c. Se elige el mal menor.
-        if abs(self.par_pos_up - self.par_pos_down) > 0.01:
+        hay_descuadre = abs(self.par_pos_up - self.par_pos_down) > 0.01
+        if not hay_descuadre:
+            self._descuadre_desde = None
+        else:
+            if self._descuadre_desde is None:
+                self._descuadre_desde = time.time()
+            esperando = (time.time() - self._descuadre_desde) < self.segundos_gracia_par
+
             lado = "Up" if self.par_pos_up > self.par_pos_down else "Down"
             b, a = (bid_up, ask_up) if lado == "Up" else (bid_down, ask_down)
             otro_ask = ask_down if lado == "Up" else ask_up
@@ -927,20 +944,54 @@ class PolymarketBot:
             perdida_completar = (coste_unit + otro_ask) - 1.0
             perdida_cortar = coste_unit - max(0.01, b)
 
-            if not cerrando and perdida_completar < perdida_cortar:
+            # Se le da margen a la segunda pata antes de deshacer nada: cortar
+            # en el mismo ciclo en que entra la primera hace imposible cerrar
+            # un par, que es justo lo que la estrategia viene a hacer. La
+            # ventana de cierre manda por encima de la gracia.
+            if esperando and not cerrando:
+                pass  # se deja la otra orden viva a la espera
+            elif not cerrando and perdida_completar < perdida_cortar:
                 self._completar_par(lado, otro_ask, bid_up, ask_up, bid_down, ask_down)
+                self._descuadre_desde = None
             else:
                 motivo = ("cerrando ventana" if cerrando
-                          else f"cortar pierde {100*perdida_cortar:.2f}c vs completar {100*perdida_completar:.2f}c")
+                          else f"sin pareja en {self.segundos_gracia_par:.0f}s; "
+                               f"cortar {100*perdida_cortar:.2f}c vs completar {100*perdida_completar:.2f}c")
                 self._vender_pata_suelta(lado, b, a, motivo)
+                self._descuadre_desde = None
 
         if cerrando:
             self.par_orden_up = self.par_orden_down = None
             return
 
-        # 3. Cotizar las dos patas, solo si el par entra con margen.
         objetivo_up = round(bid_up + self.quote_delta * max(0.0, ask_up - bid_up), 3)
         objetivo_down = round(bid_down + self.quote_delta * max(0.0, ask_down - bid_down), 3)
+
+        # 3a. Con descuadre en gracia, lo único que interesa es CERRAR el par.
+        # Se cotiza solo la pata que falta, y al precio máximo que aún deja el
+        # par rentable dado lo ya pagado — no al toque, que puede ser peor o
+        # mejor. Cotizar la pata sobrante aquí solo agrandaría el descuadre.
+        if hay_descuadre:
+            sobra = "Up" if self.par_pos_up > self.par_pos_down else "Down"
+            falta = "Down" if sobra == "Up" else "Up"
+            pagado = ((self.par_coste_up / max(self.par_pos_up, 1e-9)) if sobra == "Up"
+                      else (self.par_coste_down / max(self.par_pos_down, 1e-9)))
+            tope = 1.0 - self.margen_minimo_par - pagado
+            toque = objetivo_down if falta == "Down" else objetivo_up
+            precio = round(min(toque, tope), 3)
+            exceso = abs(self.par_pos_up - self.par_pos_down)
+            if precio >= 0.01 and exceso > 0.01:
+                orden = {"price": precio, "quantity": exceso}
+                if falta == "Up":
+                    self.par_orden_up, self.par_orden_down = orden, None
+                else:
+                    self.par_orden_down, self.par_orden_up = orden, None
+            else:
+                # Ni al mejor precio posible sale el par: no se persigue.
+                self.par_orden_up = self.par_orden_down = None
+            return
+
+        # 3b. Sin descuadre: se cotizan las dos patas, si el par entra con margen.
         coste_par = objetivo_up + objetivo_down
 
         if coste_par > 1.0 - self.margen_minimo_par:
