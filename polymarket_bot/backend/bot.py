@@ -180,6 +180,22 @@ class PolymarketBot:
         self.par_coste_down = 0.0  # USDC gastados en la pata Down
         self.par_orden_up: Optional[Dict] = None
         self.par_orden_down: Optional[Dict] = None
+        # Lotes (cantidad, precio) de cada pata, en orden de compra.
+        #
+        # Hace falta llevarlos porque valorar el exceso al COSTE MEDIO de la
+        # pata falsea el resultado y además estropea el par que queda. Caso
+        # real: Down comprado a 0.310 y luego otro lote a 0.740; al cortar el
+        # exceso a 0.720 el coste medio era 0.525, así que se registró un
+        # +0.788 inventado cuando la operación real (0.740 -> 0.720) perdía 2c.
+        # Y el par que sobrevivía pasaba de costar $0.99 a $1.2050, es decir a
+        # perder garantizado. La ganancia no era tal: era la pérdida futura
+        # traída al presente con otro signo.
+        #
+        # El exceso se deshace en LIFO: los lotes más recientes son los que lo
+        # crearon, así que son los que deben salir, dejando intacto el par que
+        # se emparejó a buen precio.
+        self.par_lotes_up: List[Dict] = []
+        self.par_lotes_down: List[Dict] = []
         # Solo se cotiza si el par entra por debajo de 1 - este margen. Cubre
         # el coste de deshacer una pata suelta; sin él se entra en pares de
         # beneficio nulo cuyo riesgo de ejecución no está pagado.
@@ -342,6 +358,7 @@ class PolymarketBot:
                 )
                 self.par_pos_up = self.par_pos_down = 0.0
                 self.par_coste_up = self.par_coste_down = 0.0
+                self.par_lotes_up, self.par_lotes_down = [], []
 
             # El inventario que quede al cierre NO se arrastra: ese contrato
             # resolvió a 0 o a 1. Se encola para liquidarlo contra el resultado
@@ -759,6 +776,9 @@ class PolymarketBot:
             return
         emparejado_antes = min(self.par_pos_up, self.par_pos_down)
         self.sim_balance_usdc -= coste
+        (self.par_lotes_up if lado == "Up" else self.par_lotes_down).append(
+            {"qty": qty, "precio": precio}
+        )
         if lado == "Up":
             self.par_pos_up += qty
             self.par_coste_up += coste
@@ -853,16 +873,34 @@ class PolymarketBot:
         precio = max(0.01, best_bid)
         ingreso = exceso * precio
 
-        if lado == "Up":
-            coste_unit = self.par_coste_up / max(self.par_pos_up, 1e-9)
-            self.par_pos_up -= exceso
-            self.par_coste_up -= exceso * coste_unit
-        else:
-            coste_unit = self.par_coste_down / max(self.par_pos_down, 1e-9)
-            self.par_pos_down -= exceso
-            self.par_coste_down -= exceso * coste_unit
+        # Se retira en LIFO: los lotes más recientes son los que crearon el
+        # exceso. Usar el coste medio de la pata registraba un beneficio que no
+        # existía y dejaba el par emparejado con un coste peor del que tenía.
+        lotes = self.par_lotes_up if lado == "Up" else self.par_lotes_down
+        por_retirar, coste_exceso = exceso, 0.0
+        while por_retirar > 1e-9 and lotes:
+            lote = lotes[-1]
+            toma = min(lote["qty"], por_retirar)
+            coste_exceso += toma * lote["precio"]
+            lote["qty"] -= toma
+            por_retirar -= toma
+            if lote["qty"] <= 1e-9:
+                lotes.pop()
+        # Si por lo que sea faltaran lotes, se completa al coste medio para no
+        # dejar la contabilidad descuadrada.
+        if por_retirar > 1e-9:
+            medio = (self.par_coste_up / max(self.par_pos_up, 1e-9)) if lado == "Up" else (self.par_coste_down / max(self.par_pos_down, 1e-9))
+            coste_exceso += por_retirar * medio
 
-        pnl = ingreso - exceso * coste_unit
+        if lado == "Up":
+            self.par_pos_up -= exceso
+            self.par_coste_up -= coste_exceso
+        else:
+            self.par_pos_down -= exceso
+            self.par_coste_down -= coste_exceso
+
+        coste_unit = coste_exceso / max(exceso, 1e-9)
+        pnl = ingreso - coste_exceso
         self.par_patas_sueltas += 1
         self.sim_balance_usdc += ingreso
         self.realized_pnl += pnl
@@ -1025,6 +1063,7 @@ class PolymarketBot:
         if self.sim_balance_usdc < coste:
             return
         self.sim_balance_usdc -= coste
+        (self.par_lotes_up if falta == "Up" else self.par_lotes_down).append({"qty": exceso, "precio": ask_otro})
         if falta == "Up":
             self.par_pos_up += exceso
             self.par_coste_up += coste
