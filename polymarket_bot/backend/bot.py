@@ -89,6 +89,10 @@ class PolymarketBot:
         # Margen mínimo exigido al par Up+Down para entrar (strategy="pair").
         # 0.005 = solo si las dos patas juntas cuestan <= $0.995.
         margen_minimo_par: float = 0.005,
+        # Si True, los fills se deciden con las operaciones REALES del mercado
+        # (data-api) en vez de con cruces del libro. Ver el comentario extenso
+        # en el bloque de estado: sin esto el par no puede completarse nunca.
+        usar_flujo_real: bool = True,
     ):
         self.token_id = token_id
         self.market_title = market_title
@@ -181,6 +185,28 @@ class PolymarketBot:
         self.par_completos = 0
         self.par_patas_sueltas = 0
 
+        # --- Motor de fills por FLUJO REAL --------------------------------
+        #
+        # El modelo anterior llenaba una orden cuando `best_ask <= mi_bid`, es
+        # decir cuando el LIBRO SE CRUZA. Eso no es cómo se llena un maker: a
+        # un maker lo llena un taker que cruza el spread y golpea su orden, sin
+        # que el libro tenga que invertirse.
+        #
+        # Con ese modelo el maker de pares era imposible por construcción. Como
+        # down_ask = 1 - up_bid exactamente (medido sobre 357.857 ticks), la
+        # condición de la pata Down se reduce a up_ask <= up_bid: la misma que
+        # la pata Up. Los dos libros son espejos, así que solo se llenaban
+        # cuando el libro se invertía, algo que casi nunca pasa.
+        #
+        # Aquí se usan las operaciones REALMENTE ejecutadas: si un taker vendió
+        # a un precio <= mi bid, mi orden estaba delante y me habrian llenado.
+        # Sigue siendo una cota superior —no se conoce la posición en la cola—
+        # pero es la misma cota que usan pair_maker.js y adverse_selection.js,
+        # y es fiel al mecanismo real en vez de a un artefacto del libro.
+        self.condition_id: Optional[str] = None
+        self._ultimo_trade_ts = 0
+        self.usar_flujo_real = usar_flujo_real
+
         # Live Trading Client (Placeholder initialized if mode is live)
         self.clob_client = None
         self._init_live_client()
@@ -270,6 +296,9 @@ class PolymarketBot:
             token_up_anterior, token_down_anterior = self.token_id_up, self.token_id_down
             self.token_id_up = info["token_id_up"]
             self.token_id_down = info["token_id_down"]
+            # Necesario para consultar el flujo real de operaciones del mercado.
+            self.condition_id = info.get("condition_id")
+            self._ultimo_trade_ts = 0
 
             # Al rotar de ventana, cancela cualquier orden simulada pendiente
             # de la ventana anterior: no tiene sentido arrastrar posición de
@@ -634,6 +663,124 @@ class PolymarketBot:
         except Exception:
             return None
 
+    async def _operaciones_recientes(self, client: httpx.AsyncClient):
+        """Operaciones ejecutadas en el mercado desde la última consulta.
+
+        Solo la primera página: a 1s de ciclo no caben 500 operaciones nuevas
+        entre llamadas, y paginar por si acaso costaría más de lo que aporta.
+        """
+        if not self.condition_id:
+            return []
+        try:
+            r = await client.get(
+                f"https://data-api.polymarket.com/trades",
+                params={"market": self.condition_id, "limit": 500, "offset": 0},
+                headers={"accept": "application/json"},
+            )
+            if r.status_code != 200:
+                return []
+            lote = r.json()
+        except Exception:
+            return []
+        if not isinstance(lote, list):
+            return []
+
+        nuevas = []
+        for t in lote:
+            try:
+                ts = int(t["timestamp"])
+                if ts <= self._ultimo_trade_ts:
+                    continue
+                nuevas.append({
+                    "ts": ts,
+                    "asset": str(t["asset"]),
+                    "side": str(t["side"]).upper(),   # lado del TAKER
+                    "price": float(t["price"]),
+                    "size": float(t["size"]),
+                })
+            except (KeyError, TypeError, ValueError):
+                continue
+        if nuevas:
+            self._ultimo_trade_ts = max(t["ts"] for t in nuevas)
+        elif self._ultimo_trade_ts == 0 and lote:
+            # Primera vuelta: se marca el punto de partida sin ejecutar nada,
+            # para no llenar órdenes con el historial entero del mercado.
+            try:
+                self._ultimo_trade_ts = max(int(t["timestamp"]) for t in lote)
+            except (KeyError, TypeError, ValueError):
+                pass
+            return []
+        return nuevas
+
+    def _fills_por_flujo(self, operaciones, bid_up, ask_up, bid_down, ask_down):
+        """Llena las órdenes en reposo con las operaciones que las habrían cruzado.
+
+        Regla: `side` es el lado del TAKER. Un taker que VENDE golpea el bid,
+        así que llena una orden de compra en reposo cuyo precio esté en o por
+        encima del precio ejecutado. La cantidad se limita al tamaño de esa
+        operación: no se puede absorber más de lo que realmente se negoció.
+        """
+        for op in operaciones:
+            if op["side"] != "SELL":
+                continue  # solo las ventas de takers llenan nuestras compras
+
+            if op["asset"] == self.token_id_up:
+                lado, orden = "Up", self.par_orden_up
+                b, a = bid_up, ask_up
+            elif op["asset"] == self.token_id_down:
+                lado, orden = "Down", self.par_orden_down
+                b, a = bid_down, ask_down
+            else:
+                continue
+
+            if not orden or op["price"] > orden["price"] + 1e-9:
+                continue
+
+            qty = min(orden["quantity"], op["size"])
+            if qty <= 1e-9:
+                continue
+            self._ejecutar_pata(lado, orden["price"], qty, b, a)
+
+    def _ejecutar_pata(self, lado: str, precio: float, qty: float,
+                       best_bid: float, best_ask: float):
+        """Contabiliza la compra de una pata. Común a ambos motores de fill."""
+        coste = qty * precio
+        if self.sim_balance_usdc < coste:
+            return
+        emparejado_antes = min(self.par_pos_up, self.par_pos_down)
+        self.sim_balance_usdc -= coste
+        if lado == "Up":
+            self.par_pos_up += qty
+            self.par_coste_up += coste
+            if self.par_orden_up and qty >= self.par_orden_up["quantity"] - 1e-9:
+                self.par_orden_up = None
+            elif self.par_orden_up:
+                self.par_orden_up["quantity"] -= qty
+        else:
+            self.par_pos_down += qty
+            self.par_coste_down += coste
+            if self.par_orden_down and qty >= self.par_orden_down["quantity"] - 1e-9:
+                self.par_orden_down = None
+            elif self.par_orden_down:
+                self.par_orden_down["quantity"] -= qty
+        self.total_sim_trades += 1
+
+        emparejado = min(self.par_pos_up, self.par_pos_down)
+        if emparejado > emparejado_antes + 0.01:
+            self.par_completos += 1
+        self.log("buy", f"PATA {lado} llena (flujo real): {qty:.2f} @ ${precio:.3f} | "
+                        f"par {self.par_pos_up:.2f}/{self.par_pos_down:.2f} (emparejado {emparejado:.2f})")
+        self.journal.registrar(
+            mode=self.mode, strategy=self.strategy, side="BUY",
+            price=precio, qty=qty, cash=-coste,
+            token_id=self.token_id_up if lado == "Up" else self.token_id_down,
+            market_title=self.market_title, outcome_name=lado,
+            best_bid=best_bid, best_ask=best_ask,
+            position_after=self.par_pos_up if lado == "Up" else self.par_pos_down,
+            avg_cost_after=precio,
+            note=f"pata_{lado.lower()}_flujo",
+        )
+
     def _fill_par(self, lado: str, best_bid: float, best_ask: float):
         """Ejecuta la orden en reposo de una pata si el mercado la cruza."""
         orden = self.par_orden_up if lado == "Up" else self.par_orden_down
@@ -747,8 +894,12 @@ class PolymarketBot:
         self._last_mid = (bid_up + ask_up) / 2.0
 
         # 1. Ejecutar lo que el mercado haya cruzado.
-        self._fill_par("Up", bid_up, ask_up)
-        self._fill_par("Down", bid_down, ask_down)
+        if self.usar_flujo_real:
+            operaciones = await self._operaciones_recientes(client)
+            self._fills_por_flujo(operaciones, bid_up, ask_up, bid_down, ask_down)
+        else:
+            self._fill_par("Up", bid_up, ask_up)
+            self._fill_par("Down", bid_down, ask_down)
 
         restantes = self.segundos_restantes()
         cerrando = restantes is not None and restantes < self.segundos_para_liquidar

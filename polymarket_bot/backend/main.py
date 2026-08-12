@@ -157,6 +157,9 @@ class BotStartRequest(BaseModel):
     poll_interval_s: float = 1.0
     # Solo para strategy="pair": margen minimo exigido al par Up+Down.
     margen_minimo_par: float = 0.005
+    # Fills por operaciones REALES del mercado en vez de por cruces del libro.
+    # Ver PolymarketBot.__init__: sin esto el par no puede completarse nunca.
+    usar_flujo_real: bool = True
 
 
 # REST Endpoints
@@ -266,6 +269,7 @@ async def start_bot(req: BotStartRequest):
             segundos_para_liquidar=req.segundos_para_liquidar,
             poll_interval_s=req.poll_interval_s,
             margen_minimo_par=req.margen_minimo_par,
+            usar_flujo_real=req.usar_flujo_real,
         )
         
         # Clear log history for the new session

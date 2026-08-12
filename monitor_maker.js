@@ -54,9 +54,31 @@ async function ciclo() {
     return;
   }
 
+  const esPar = st.strategy === 'pair';
+
   // --- vela nueva (rotación de token_id) ---
   if (prev.token_id !== st.token_id) {
-    console.log(`[${hora()}] VELA NUEVA: ${st.market_title} | inventario ${fmt(st.position, 2)} @ ${fmt(st.avg_buy_price)}`);
+    const inventario = esPar
+      ? `par ${fmt(st.par_pos_up, 2)} Up / ${fmt(st.par_pos_down, 2)} Down (coste $${fmt(st.par_coste_total, 2)})`
+      : `inventario ${fmt(st.position, 2)} @ ${fmt(st.avg_buy_price)}`;
+    console.log(`[${hora()}] VELA NUEVA: ${st.market_title} | ${inventario}`);
+  }
+
+  // --- par cerrado -----------------------------------------------------
+  // En la estrategia de pares lo que decide el resultado no es la posición
+  // sino el COSTE del par: por debajo de $1.00 gana, por encima pierde,
+  // pase lo que pase con el precio. Es la única cifra que hay que mirar.
+  if (esPar) {
+    const empAntes = prev.par_emparejado || 0;
+    const empAhora = st.par_emparejado || 0;
+    if (empAhora > empAntes + 0.01) {
+      const costeUnit = empAhora > 0 ? st.par_coste_total / empAhora : 0;
+      const margen = 100 * (1 - costeUnit);
+      console.log(
+        `[${hora()}] PAR EMPAREJADO: ${fmt(empAhora, 2)} contratos | coste $${fmt(costeUnit, 4)} ` +
+        `| margen ${margen >= 0 ? '+' : ''}${fmt(margen, 2)}c ${margen > 0 ? '(GANA al vencimiento)' : '(PIERDE)'}`
+      );
+    }
   }
 
   // --- fill relevante ---
