@@ -1383,6 +1383,8 @@ class PolymarketBot:
             "par_orden_down": self.par_orden_down,
             "par_completos": self.par_completos,
             "par_patas_sueltas": self.par_patas_sueltas,
+            "usar_flujo_real": self.usar_flujo_real,
+            "condition_id": self.condition_id,
             "token_id": self.token_id,
             "market_title": self.market_title,
             "outcome_name": self.outcome_name,

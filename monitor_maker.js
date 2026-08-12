@@ -128,6 +128,19 @@ async function ciclo() {
   // problema conocido de latencia, no una avería nueva, y avisar de cada uno
   // llenaba el canal y tapaba los fills, que es lo que hay que ver. Una caída
   // real (el visor muerto) supera de sobra este umbral y se sigue reportando.
+  //
+  // La estrategia de pares corre con use_analysis_signal=false a propósito: el
+  // par gana o pierde por su coste, no por la dirección del precio, así que no
+  // consulta al visor. Sin esta guarda, `analysis_signal` viene a null y se
+  // reportaba como caída sostenida cada vez — una alarma falsa constante.
+  const usaSenal = st.analysis_signal !== null && st.analysis_signal !== undefined;
+  if (!usaSenal) {
+    ciclosSinSenal = 0;
+    caidaReportada = false;
+    prev = st;
+    return;
+  }
+
   const okAhora = Boolean(st.analysis_signal && st.analysis_signal.ok);
   if (okAhora) {
     if (caidaReportada) console.log(`[${hora()}] señal de analisis recuperada`);
