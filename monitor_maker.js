@@ -74,9 +74,16 @@ async function ciclo() {
     if (empAhora > empAntes + 0.01) {
       const costeUnit = empAhora > 0 ? st.par_coste_total / empAhora : 0;
       const margen = 100 * (1 - costeUnit);
+      // Un par a $1.0000 exactos NO pierde: empata. Y suele venir de haber
+      // completado cruzando el spread para evitar cortar la pata suelta, que
+      // habría costado más. Etiquetarlo como pérdida confunde una decisión
+      // correcta con un error.
+      const veredicto = margen > 0.001 ? '(GANA al vencimiento)'
+        : margen < -0.001 ? '(PIERDE)'
+        : '(EMPATA)';
       console.log(
         `[${hora()}] PAR EMPAREJADO: ${fmt(empAhora, 2)} contratos | coste $${fmt(costeUnit, 4)} ` +
-        `| margen ${margen >= 0 ? '+' : ''}${fmt(margen, 2)}c ${margen > 0 ? '(GANA al vencimiento)' : '(PIERDE)'}`
+        `| margen ${margen >= 0 ? '+' : ''}${fmt(margen, 2)}c ${veredicto}`
       );
     }
   }
