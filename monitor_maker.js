@@ -71,7 +71,13 @@ async function ciclo() {
   if (esPar) {
     const empAntes = prev.par_emparejado || 0;
     const empAhora = st.par_emparejado || 0;
-    if (empAhora > empAntes + 0.01) {
+    // El coste por par solo significa algo con las patas CUADRADAS: divide el
+    // coste total entre la cantidad emparejada, así que si hay una pata suelta
+    // en libros su coste se reparte entre los pares y sale un número absurdo.
+    // Visto en producción: $1.8219 por par mientras había 4.04 contratos Down
+    // sin cortar; doce segundos después, ya cuadrado, era $1.0199.
+    const descuadre = Math.abs((st.par_pos_up || 0) - (st.par_pos_down || 0));
+    if (empAhora > empAntes + 0.01 && descuadre < 0.01) {
       const costeUnit = empAhora > 0 ? st.par_coste_total / empAhora : 0;
       const margen = 100 * (1 - costeUnit);
       // Un par a $1.0000 exactos NO pierde: empata. Y suele venir de haber
