@@ -54,9 +54,62 @@ CREATE INDEX IF NOT EXISTS idx_maker_trades_token ON maker_trades(token_id);
 """
 
 
+def _respaldar(ruta: str, maximo: int = 20) -> Optional[str]:
+    """Copia el diario antes de abrirlo, y conserva los `maximo` últimos.
+
+    El diario es el único sitio donde vive la evidencia acumulada: los pares
+    liquidados, su margen y el desglose entre edge estructural y ruido
+    direccional. Ya se perdió una tanda entera de datos (70 operaciones de la
+    estrategia de pares) sin que quedara forma de recalcularlos, así que se
+    respalda en cada arranque.
+
+    Se usa VACUUM INTO en vez de copiar el fichero: con WAL activo una copia
+    plana puede salir inconsistente, porque parte de los datos vive en el -wal
+    y no en el .db. VACUUM INTO produce una instantánea coherente.
+
+    Nunca propaga excepciones: fallar al respaldar no puede impedir operar.
+    """
+    try:
+        if not os.path.exists(ruta) or os.path.getsize(ruta) == 0:
+            return None
+        con = sqlite3.connect(ruta)
+        try:
+            if con.execute("SELECT COUNT(*) FROM maker_trades").fetchone()[0] == 0:
+                return None   # nada que respaldar
+        except sqlite3.Error:
+            return None       # base sin esquema todavía
+        finally:
+            con.close()
+
+        carpeta = os.path.join(os.path.dirname(ruta), "respaldos_diario")
+        os.makedirs(carpeta, exist_ok=True)
+        sello = time.strftime("%Y%m%d-%H%M%S")
+        destino = os.path.join(carpeta, f"maker_trades-{sello}.db")
+
+        con = sqlite3.connect(ruta)
+        try:
+            con.execute("VACUUM INTO ?", (destino,))
+        finally:
+            con.close()
+
+        previos = sorted(
+            f for f in os.listdir(carpeta)
+            if f.startswith("maker_trades-") and f.endswith(".db")
+        )
+        for viejo in previos[:-maximo]:
+            try:
+                os.remove(os.path.join(carpeta, viejo))
+            except OSError:
+                pass
+        return destino
+    except Exception:
+        return None
+
+
 class TradeJournal:
     def __init__(self, ruta: str = RUTA_DB):
         self.ruta = ruta
+        self.respaldo = _respaldar(ruta)
         # El bot corre en un loop asíncrono pero SQLite aquí se usa de forma
         # síncrona y muy esporádica (un puñado de escrituras por vela), así que
         # un lock basta y evita arrastrar una dependencia async.
