@@ -85,10 +85,56 @@ function backfill(motivo) {
 
 const periodico = setInterval(() => backfill('periódico'), BACKFILL_EVERY_MS);
 
+// ---- Watchdog del feed ---------------------------------------------------
+//
+// Vigilar que el proceso siga VIVO no basta: el 2026-08-12 el feed de precios
+// murió a las 18:33 y el colector siguió corriendo 7,5 horas grabando velas
+// sin precio de referencia, que no sirven para nada y no se pueden recuperar
+// (gamma deja de servir los mercados viejos por slug). El proceso estaba sano;
+// lo que estaba muerto era su conexión, y eso el supervisor no lo veía.
+//
+// Aquí se mira el DATO, no el proceso: si el último precio guardado tiene más
+// de UMBRAL_FEED_MS, se mata al colector para que el ciclo de reinicio de
+// arriba lo levante con una conexión nueva.
+const UMBRAL_FEED_MS = 3 * 60 * 1000;   // 3 min sin un solo precio = feed muerto
+const REVISION_FEED_MS = 60 * 1000;
+let Database = null;
+try {
+  Database = require('better-sqlite3');
+} catch (e) {
+  log('watchdog del feed desactivado: no se pudo cargar better-sqlite3');
+}
+
+function edadUltimoPrecio() {
+  if (!Database) return null;
+  let db;
+  try {
+    db = new Database(path.join(DIR, 'pmbtc.db'), { readonly: true });
+    const r = db.prepare('SELECT MAX(ts) m FROM underlying').get();
+    if (!r || !r.m) return null;
+    return Date.now() - r.m;
+  } catch (e) {
+    return null;   // la base puede estar bloqueada un instante; no es motivo de alarma
+  } finally {
+    if (db) try { db.close(); } catch {}
+  }
+}
+
+const vigilanciaFeed = setInterval(() => {
+  if (stopping) return;
+  const colector = HIJOS.find((h) => h.nombre === 'colector');
+  if (!colector || !colector.proc) return;   // ya está en pleno reinicio
+  const edad = edadUltimoPrecio();
+  if (edad == null || edad < UMBRAL_FEED_MS) return;
+  log(`feed sin datos desde hace ${Math.round(edad / 1000)}s — reiniciando el colector`);
+  colector.proc.kill();   // el handler de 'exit' se encarga de relanzarlo
+}, REVISION_FEED_MS);
+
 function cerrar(sig) {
   if (stopping) return;
   stopping = true;
   clearInterval(periodico);
+  clearInterval(vigilanciaFeed);
   log(`recibido ${sig}, cerrando`);
   for (const h of HIJOS) if (h.proc) h.proc.kill();
   setTimeout(() => process.exit(0), 1500);

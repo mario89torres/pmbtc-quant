@@ -15,6 +15,9 @@ class PriceFeed {
     this.closed = false;
     this.last = { chainlink: null, binance: null };
     this.backoff = 1000;
+    // Marca del intento de reconexión en curso. Sin esto, un socket que
+    // dispara `onerror` Y `onclose` programaría dos reconexiones en paralelo.
+    this._reintento = null;
   }
 
   start() {
@@ -24,7 +27,27 @@ class PriceFeed {
 
   stop() {
     this.closed = true;
+    if (this._reintento) clearTimeout(this._reintento);
+    this._reintento = null;
     if (this.ws) this.ws.close();
+  }
+
+  // Único punto por el que se reprograma la conexión.
+  //
+  // Antes el reintento colgaba solo de `onclose`, y eso dejó el feed muerto 7,5
+  // horas el 2026-08-12: a las 18:33:12 se cerró y programó reconexión, el
+  // intento fallo con "network error or non-101 status code" —que dispara
+  // `onerror` pero no siempre `onclose`— y ahí se rompió la cadena. Ni un solo
+  // evento de feed después. El proceso seguía vivo grabando velas sin precio
+  // de referencia, que no sirven para nada.
+  _reprogramar(motivo) {
+    if (this.closed || this._reintento) return;
+    this.log(`[feed] ${motivo}; reconectando en ${this.backoff}ms`);
+    this._reintento = setTimeout(() => {
+      this._reintento = null;
+      this._connect();
+    }, this.backoff);
+    this.backoff = Math.min(this.backoff * 2, 30000);
   }
 
   _connect() {
@@ -62,14 +85,12 @@ class PriceFeed {
       }
     };
 
-    ws.onerror = (e) => this.log('[feed] error', e.message || e.type);
-
-    ws.onclose = (e) => {
-      if (this.closed) return;
-      this.log(`[feed] cerrado (${e.code}), reconectando en ${this.backoff}ms`);
-      setTimeout(() => this._connect(), this.backoff);
-      this.backoff = Math.min(this.backoff * 2, 30000);
-    };
+    // Los dos caminos reprograman. Un fallo de red antes del handshake solo
+    // dispara `onerror`, así que dejarlo únicamente en `onclose` deja el feed
+    // muerto para siempre. `_reprogramar` ignora el segundo aviso si ya hay un
+    // intento en cola, de modo que recibir ambos no duplica la reconexión.
+    ws.onerror = (e) => this._reprogramar(`error ${e.message || e.type}`);
+    ws.onclose = (e) => this._reprogramar(`cerrado (${e.code})`);
   }
 
   _emit(source, p) {
